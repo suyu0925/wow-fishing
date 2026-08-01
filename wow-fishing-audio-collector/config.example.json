@@ -1,0 +1,15 @@
+{
+  "data_dir": "data",
+  "sample_rate": 16000,
+  "chunk_seconds": 60,
+  "queue_seconds": 10,
+  "device_index": null,
+  "hotkeys": {
+    "positive": "<ctrl>+<alt>+1",
+    "hard_negative": "<ctrl>+<alt>+2",
+    "undo": "<ctrl>+<alt>+z",
+    "pause_resume": "<ctrl>+<alt>+r",
+    "quit": "<ctrl>+<alt>+q"
+  }
+}
+

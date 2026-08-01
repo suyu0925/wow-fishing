@@ -1,0 +1,22 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "wow-fishing-audio-collector"
+version = "0.1.0"
+description = "Windows system-audio collector for World of Warcraft fishing bite samples"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "numpy>=1.24",
+    "PyAudioWPatch>=0.2.12.7",
+    "pynput>=1.7.7",
+]
+
+[project.scripts]
+wow-audio-collector = "wow_audio_collector.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
