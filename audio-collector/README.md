@@ -48,6 +48,13 @@ wow-audio-collector devices
 wow-audio-collector record --config config.json --mode fishing
 ```
 
+每次采集都建议用 `--note` 记录可复现场景，至少包含游戏版本和语言、地点或活动、窗口模式和分辨率、游戏音量以及外部背景声。例如：
+
+```powershell
+wow-audio-collector record --config config.json --mode fishing `
+  --note "正式服简中；多恩岛钓鱼；无边框 2560x1440；游戏音量 50%；无外部音频"
+```
+
 录音在程序启动后立即开始。默认热键：
 
 | 操作 | 热键 |
@@ -110,6 +117,14 @@ wow-audio-collector build `
 ```
 
 默认输出位置为 `data/dataset/<session_id>`。重复构建会覆盖同名切片和清单；已经不在清单中的旧切片不会参与后续训练。
+
+也可以批量构建会话根目录下所有 `status=completed` 的直接子目录：
+
+```powershell
+wow-audio-collector build-all --sessions-dir data\sessions
+```
+
+默认批量输出到 `data/dataset`。未完成会话会显示警告并跳过；完整但无效的会话会在其余会话处理完成后汇总报错并令命令返回非零。批量构建只覆盖派生切片和清单，不修改原始 WAV、`session.json` 或 `events.jsonl`。
 
 ## 数据结构
 

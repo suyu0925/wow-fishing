@@ -1,0 +1,13 @@
+{
+  "schema_version": 1,
+  "dataset_dir": "../audio-collector/data/dataset",
+  "sessions_dir": "../audio-collector/data/sessions",
+  "output_dir": "artifacts",
+  "seed": 20260801,
+  "split": {
+    "train": 0.6,
+    "validation": 0.2,
+    "test": 0.2
+  },
+  "excluded_sessions": []
+}

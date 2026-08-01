@@ -143,6 +143,11 @@ def build_dataset(
         dataset_dir = data_dir / "dataset" / session_id
     else:
         dataset_dir = output_dir
+    resolved_dataset = dataset_dir.resolve()
+    sessions_root = session_dir.resolve().parent
+    if resolved_dataset == sessions_root or sessions_root in resolved_dataset.parents:
+        raise DatasetBuildError("数据集输出目录不能位于原始会话根目录内")
+    dataset_dir = resolved_dataset
     clips_dir = dataset_dir / "clips"
     clips_dir.mkdir(parents=True, exist_ok=True)
 
