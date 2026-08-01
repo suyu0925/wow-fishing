@@ -14,6 +14,7 @@ from .audio import (
 from .collector import Collector
 from .config import ConfigError, HotkeyConfig, RecorderConfig, load_config
 from .dataset import DatasetBuildError, build_dataset
+from .feedback import OverlayError
 from .hotkeys import HotkeyDependencyError
 
 
@@ -71,6 +72,7 @@ def main(argv: list[str] | None = None) -> int:
         ConfigError,
         DatasetBuildError,
         HotkeyDependencyError,
+        OverlayError,
         OSError,
         ValueError,
     ) as exc:
@@ -182,4 +184,3 @@ def _positive_override(value: int, name: str) -> int:
 
 if __name__ == "__main__":
     raise SystemExit(main())
-
