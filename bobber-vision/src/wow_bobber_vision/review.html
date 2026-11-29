@@ -1,0 +1,200 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>浮标复核</title>
+  <style>
+    :root { color-scheme: dark; font-family: "Microsoft YaHei UI", "Segoe UI", sans-serif; }
+    body { margin: 0; color: #edf4f6; background: #10191e; }
+    main { max-width: 1500px; margin: auto; padding: 24px clamp(16px, 4vw, 48px); }
+    header { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
+    h1 { font-size: 24px; margin: 0; }
+    small, .muted { color: #aebec7; }
+    .bar { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin: 14px 0; }
+    button { font: inherit; padding: 8px 13px; border: 1px solid #58717f; border-radius: 7px; background: #243640; color: inherit; cursor: pointer; }
+    button:hover:enabled { border-color: #b4d1dc; background: #334d5b; }
+    button:disabled { opacity: .45; cursor: default; }
+    button:focus-visible, #viewer:focus-visible { outline: 2px solid #9ce8d0; outline-offset: 3px; }
+    #save, #correct { background: #15634e; border-color: #42977d; }
+    #zoom { margin-left: auto; }
+    #viewer { height: min(70vh, 870px); overflow: auto; border: 1px solid #43535c; border-radius: 9px; background: #0b1116; }
+    #scene { position: relative; margin: 0 auto; }
+    #frame { width: 100%; height: auto; display: block; }
+    #viewer.picking { cursor: crosshair; }
+    .marker { position: absolute; width: 23px; height: 23px; border-radius: 50%; border: 2px solid currentColor; transform: translate(-50%, -50%); box-shadow: 0 0 0 2px #111; pointer-events: none; }
+    .marker::before, .marker::after { content: ""; position: absolute; top: 50%; left: 50%; background: currentColor; transform: translate(-50%, -50%); }
+    .marker::before { width: 14px; height: 2px; }
+    .marker::after { width: 2px; height: 14px; }
+    #prediction, .prediction { color: #ffd175; }
+    #actual, .actual { color: #75f3cf; }
+    #status { margin: 12px 0 0; min-height: 1.5em; }
+  </style>
+</head>
+<body>
+  <main>
+    <header>
+      <h1>浮标复核</h1>
+      <small id="capture"></small>
+    </header>
+    <div class="bar">
+      <button id="correct" disabled>识别正确</button>
+      <button id="fix" disabled>标记真实位置</button>
+      <button id="save" disabled hidden>保存位置</button>
+      <button id="absent" disabled>画面没有浮标</button>
+      <button id="zoom" disabled aria-pressed="false">查看原图 1:1</button>
+    </div>
+    <div id="viewer" tabindex="0" aria-label="抛竿后的截图">
+      <div id="scene">
+        <img id="frame" alt="抛竿后的游戏截图" draggable="false">
+        <span class="marker" id="prediction" hidden aria-hidden="true"></span>
+        <span class="marker" id="actual" hidden aria-hidden="true"></span>
+      </div>
+    </div>
+    <div class="bar muted">
+      <span class="prediction">黄色 · 程序标记</span>
+      <span class="actual">绿色 · 人工位置</span>
+    </div>
+    <p id="status" role="status">正在加载截图…</p>
+  </main>
+  <script>
+    const capture = document.querySelector("#capture");
+    const correct = document.querySelector("#correct");
+    const fix = document.querySelector("#fix");
+    const save = document.querySelector("#save");
+    const absent = document.querySelector("#absent");
+    const zoom = document.querySelector("#zoom");
+    const viewer = document.querySelector("#viewer");
+    const scene = document.querySelector("#scene");
+    const frame = document.querySelector("#frame");
+    const prediction = document.querySelector("#prediction");
+    const actual = document.querySelector("#actual");
+    const feedbackStatus = document.querySelector("#status");
+    let size;
+    let predictedPoint;
+    let pickedPoint = null;
+    let picking = false;
+    let saving = false;
+    let fullSize = false;
+
+    function position(marker, point) {
+      marker.hidden = point === null;
+      if (point) {
+        marker.style.left = ((point[0] + 0.5) * 100 / size[0]) + "%";
+        marker.style.top = ((point[1] + 0.5) * 100 / size[1]) + "%";
+      }
+    }
+
+    function updateButtons() {
+      correct.disabled = saving || predictedPoint === null;
+      fix.disabled = saving;
+      absent.disabled = saving;
+      save.hidden = !picking;
+      save.disabled = saving || pickedPoint === null;
+    }
+
+    function resize() {
+      const fit = Math.min(viewer.clientWidth, viewer.clientHeight * size[0] / size[1]);
+      scene.style.width = (fullSize ? size[0] : Math.floor(fit)) + "px";
+    }
+
+    function showSaved(record) {
+      picking = false;
+      pickedPoint = null;
+      viewer.classList.remove("picking");
+      position(actual, record.verdict === "corrected" ? record.actual_point : null);
+      const description = {
+        correct: "识别正确",
+        corrected: "真实位置 (" + (record.actual_point || []).join(", ") + ")",
+        no_bobber: "画面没有浮标",
+      };
+      feedbackStatus.textContent = "已保存 · " + description[record.verdict];
+    }
+
+    async function submit(verdict) {
+      if (saving) return;
+      saving = true;
+      updateButtons();
+      const payload = {verdict};
+      if (verdict === "corrected") payload.point = pickedPoint;
+      try {
+        const response = await fetch("feedback", {
+          method: "POST",
+          headers: {"Content-Type": "application/json"},
+          body: JSON.stringify(payload),
+        });
+        const record = await response.json();
+        if (!response.ok) throw new Error(record.error);
+        showSaved(record);
+      } catch (error) {
+        feedbackStatus.textContent = "保存失败，请重试。";
+      } finally {
+        saving = false;
+        updateButtons();
+      }
+    }
+
+    function enablePicking() {
+      picking = true;
+      viewer.classList.add("picking");
+      updateButtons();
+      feedbackStatus.textContent = "请在截图上点一下浮标中心，然后保存位置。";
+    }
+
+    correct.addEventListener("click", () => submit("correct"));
+    fix.addEventListener("click", enablePicking);
+    save.addEventListener("click", () => submit("corrected"));
+    absent.addEventListener("click", () => submit("no_bobber"));
+    frame.addEventListener("click", (event) => {
+      if (!picking || saving) return;
+      const bounds = frame.getBoundingClientRect();
+      pickedPoint = [
+        Math.min(size[0] - 1, Math.max(0, Math.floor((event.clientX - bounds.left) * size[0] / bounds.width))),
+        Math.min(size[1] - 1, Math.max(0, Math.floor((event.clientY - bounds.top) * size[1] / bounds.height))),
+      ];
+      position(actual, pickedPoint);
+      feedbackStatus.textContent = "已选位置 (" + pickedPoint.join(", ") + ")，可重新点击或保存。";
+      updateButtons();
+    });
+    zoom.addEventListener("click", () => {
+      fullSize = !fullSize;
+      resize();
+      zoom.setAttribute("aria-pressed", String(fullSize));
+      zoom.textContent = fullSize ? "适合窗口" : "查看原图 1:1";
+      if (fullSize) {
+        const [x, y] = pickedPoint || predictedPoint || [size[0] / 2, size[1] / 2];
+        viewer.scrollTo(x - viewer.clientWidth / 2, y - viewer.clientHeight / 2);
+      }
+    });
+
+    async function load() {
+      try {
+        const response = await fetch("data");
+        if (!response.ok) throw new Error("Missing review");
+        const data = await response.json();
+        size = data.image_size;
+        predictedPoint = data.predicted_point;
+        capture.textContent = data.capture + " · " + size.join(" × ");
+        frame.src = "after.png";
+        await frame.decode();
+        resize();
+        new ResizeObserver(resize).observe(viewer);
+        zoom.disabled = false;
+        position(prediction, predictedPoint);
+        if (data.latest_review) {
+          showSaved(data.latest_review);
+        } else if (predictedPoint === null) {
+          enablePicking();
+          feedbackStatus.textContent = "本轮没有候选。请标记真实浮标，或选择画面没有浮标。";
+        } else {
+          feedbackStatus.textContent = "请判断黄色十字是否落在浮标上。";
+        }
+        updateButtons();
+      } catch (error) {
+        feedbackStatus.textContent = "无法加载本轮截图。请确认采集工具仍在运行。";
+      }
+    }
+    load();
+  </script>
+</body>
+</html>
