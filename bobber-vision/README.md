@@ -47,3 +47,20 @@ uv pip install --python .\.venv\Scripts\python.exe -e .
 保持镜头不动，比较多次抛竿时十字是否落在真实浮标上。也可以在未抛竿时连续采集两组画面，观察水波和其他物体产生的误识别。模板匹配使用当前截图缩放下的固定尺寸。提供模板后，达到模板阈值的候选优先用于屏幕标记，缺少模板候选时使用画面差分结果。
 
 如果窗口标题不含 `World of Warcraft` 或 `魔兽世界`，向 `capture` 加上 `--window-title "你的窗口标题片段"`。
+
+## 模拟拾取时机
+
+在 `bobber-vision` 目录运行。首次使用此模式时，把两个音频模块装进同一个虚拟环境。
+
+```powershell
+uv pip install --python .\.venv\Scripts\python.exe -e ..\audio-collector -e ..\audio-training
+.\.venv\Scripts\wow-bobber-vision.exe dry-run --model "..\audio-training\artifacts\runs\<训练目录>\model" --template ".\artifacts\bobber-template.png"
+```
+
+1. 按 **Ctrl+Alt+B**，手动抛竿，浮标落水后按 **Ctrl+Alt+N**。
+2. 在覆盖层确认或修正浮标位置。程序显示「已确认浮标，等待上钩」。保持镜头不动。
+3. 听到真实上钩时可以按 **Ctrl+Alt+K** 记录人工时间。模型触发时会显示「模拟拾取」和拟拾取点。拾取和下一轮抛竿仍由你手动操作。按 **Ctrl+Alt+J** 退出。
+
+模拟复用导出的阈值，每轮最多提示一次。默认从按下 **Ctrl+Alt+N** 起等待 20 秒，可用 `--round-timeout` 调整。只接受落水截图键之后采集的完整 2 秒音频窗口，因此落水后的最初 2 秒不用于触发。切走游戏、移动或调整窗口、跳过复核、确认无浮标或开始下一轮都会结束当前轮。
+
+每次运行生成 `artifacts/dry-runs/<运行目录>/events.jsonl`。日志保存人工上钩时间、拟拾取的窗口结束时间、模型分数、点位和回合结果。两种时间都记录时，`relative_to_manual_ms` 表示模拟音频窗口结束相对人工按键的偏移，包含人工反应时间。默认监听系统默认输出，可用 `--device-index` 指定回环设备。

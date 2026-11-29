@@ -65,6 +65,7 @@ class WindowsCapture:
         self._hotkeys: list[int] = []
         self._markers: list[int] = []
         self._marker_window: GameWindow | None = None
+        self._marker_until: float | None = None
 
     def __enter__(self) -> WindowsCapture:
         return self
@@ -75,15 +76,21 @@ class WindowsCapture:
             self.api.UnregisterHotKey(None, hotkey_id)
         self.api.SetThreadDpiAwarenessContext(self._previous_dpi)
 
-    def register_hotkeys(self) -> None:
-        for hotkey_id, key in enumerate("BNJ", start=1):
+    def register_hotkeys(self, *, include_bite: bool = False) -> None:
+        for hotkey_id, key in enumerate("BNJK" if include_bite else "BNJ", start=1):
             # MOD_ALT | MOD_CONTROL | MOD_NOREPEAT
             if not self.api.RegisterHotKey(None, hotkey_id, 0x4003, ord(key)):
+                if key == "K":
+                    print("Ctrl+Alt+K 已被占用，本次可以模拟拾取，人工时间标记不可用。", flush=True)
+                    continue
                 raise ValueError(f"无法注册 Ctrl+Alt+{key}，请关闭占用该快捷键的程序")
             self._hotkeys.append(hotkey_id)
 
     def next_hotkey(self) -> int | None:
-        if self._marker_window is not None and self.foreground_window() != self._marker_window:
+        if self._marker_window is not None and (
+            self.foreground_window() != self._marker_window
+            or (self._marker_until is not None and time.monotonic() >= self._marker_until)
+        ):
             self.hide_marker()
         message = wintypes.MSG()
         while self.api.PeekMessageW(ctypes.byref(message), None, 0, 0, 1):
@@ -128,7 +135,7 @@ class WindowsCapture:
             raise ValueError("截图时游戏窗口失去焦点或位置发生变化，请重试")
         return Burst(window, frames, timestamps)
 
-    def show_marker(self, window: GameWindow, candidate: Candidate) -> bool:
+    def show_marker(self, window: GameWindow, candidate: Candidate, *, seconds: float | None = None) -> bool:
         self.hide_marker()
         if self.foreground_window() != window:
             return False
@@ -163,6 +170,7 @@ class WindowsCapture:
             self.hide_marker()
             raise
         self._marker_window = window
+        self._marker_until = None if seconds is None else time.monotonic() + seconds
         return True
 
     def _show_marker_part(self, x: int, y: int, width: int, height: int, style: int) -> None:

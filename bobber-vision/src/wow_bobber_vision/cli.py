@@ -2,9 +2,11 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import sys
 import time
+from contextlib import ExitStack
 from dataclasses import asdict
 from datetime import datetime, timezone
 from pathlib import Path
@@ -26,14 +28,20 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="wow-bobber-vision", description="浮标定位预览")
     commands = parser.add_subparsers(dest="command", required=True)
     capture = commands.add_parser("capture", help="用热键采集并预览浮标候选")
-    capture.add_argument("--output", type=Path, default=Path("artifacts/captures"))
-    capture.add_argument("--window-title", help="目标窗口标题片段，默认匹配魔兽世界")
+    dry_run = commands.add_parser("dry-run", help="手动抛竿并模拟本轮拾取时机")
+    for live in (capture, dry_run):
+        live.add_argument("--output", type=Path, default=Path("artifacts/captures"))
+        live.add_argument("--window-title", help="目标窗口标题片段，默认匹配魔兽世界")
+    dry_run.add_argument("--model", type=Path, required=True, help="已导出的音频模型目录")
+    dry_run.add_argument("--device-index", type=int, help="WASAPI 回环设备索引")
+    dry_run.add_argument("--round-timeout", type=float, default=20, help="落水截图后等待的秒数")
+    dry_run.add_argument("--log-dir", type=Path, default=Path("artifacts/dry-runs"))
     analyze = commands.add_parser("analyze", help="用已保存的截图重新计算候选")
     analyze.add_argument("--session", type=Path, required=True)
     review = commands.add_parser("review", help="打开已保存的一轮浮标识别复核窗口")
     review.add_argument("--session", type=Path, required=True)
     review.add_argument("--analysis", help="分析目录名，默认使用最近一次分析")
-    for command in (capture, analyze):
+    for command in (capture, dry_run, analyze):
         command.add_argument("--roi", type=int, nargs=4, metavar=("X", "Y", "W", "H"))
         command.add_argument("--template", type=Path, help="同一游戏缩放下裁出的浮标 PNG")
     args = parser.parse_args(argv)
@@ -42,13 +50,13 @@ def main(argv: list[str] | None = None) -> int:
             _review_saved(args.session, args.analysis)
         else:
             template = _load_image(args.template) if args.template is not None else None
-            if args.command == "capture":
+            if args.command in {"capture", "dry-run"}:
                 _capture(args, template)
             else:
                 _analyze(args.session, args.roi, template)
     except KeyboardInterrupt:
         pass
-    except (OSError, ValueError, cv2.error) as exc:
+    except (OSError, ValueError, RuntimeError, cv2.error) as exc:
         print(f"错误：{exc}", file=sys.stderr)
         return 1
     return 0
@@ -67,13 +75,30 @@ def _capture(args: argparse.Namespace, template: np.ndarray | None) -> None:
             raise ValueError("--window-title 必须填写实际窗口标题的一部分")
         titles = (title,)
 
-    with WindowsCapture() as desktop, ReviewOverlay(desktop) as overlay:
-        desktop.register_hotkeys()
+    with ExitStack() as stack:
+        desktop = stack.enter_context(WindowsCapture())
+        dry_run = None
+        if args.command == "dry-run":
+            from .dry_run import DryRun
+
+            if not math.isfinite(args.round_timeout) or args.round_timeout <= 0:
+                raise ValueError("--round-timeout 必须是有限的正数")
+            dry_run = stack.enter_context(DryRun(
+                desktop, args.model, args.device_index, args.round_timeout,
+                _new_directory(args.log_dir) / "events.jsonl",
+            ))
+            print("确认点位后等待模拟拾取。Ctrl+Alt+K 可记录听到真实上钩的时间。", flush=True)
+        overlay = stack.enter_context(ReviewOverlay(
+            desktop, on_review=dry_run.review if dry_run is not None else None
+        ))
+        desktop.register_hotkeys(include_bite=dry_run is not None)
         print("切到游戏。Ctrl+Alt+B 采集抛竿前画面，Ctrl+Alt+N 采集浮标落水后的画面。", flush=True)
         print("每轮识别后自动显示复核按钮。Ctrl+Alt+J 退出。", flush=True)
         print("保持镜头不动，截图时把鼠标移出水面。", flush=True)
         before: Burst | None = None
         while True:
+            if dry_run is not None and dry_run.update():
+                overlay.close()
             try:
                 overlay.update()
                 hotkey = desktop.next_hotkey()
@@ -82,7 +107,12 @@ def _capture(args: argparse.Namespace, template: np.ndarray | None) -> None:
                     continue
                 if hotkey == 3:
                     break
+                if hotkey == 4 and dry_run is not None:
+                    dry_run.mark_bite()
+                    continue
                 if hotkey == 1:
+                    if dry_run is not None:
+                        dry_run.finish("new_round")
                     overlay.close()
                     before = None
                     before = desktop.capture_burst(titles)
@@ -91,6 +121,8 @@ def _capture(args: argparse.Namespace, template: np.ndarray | None) -> None:
                 if before is None:
                     print("请先按 Ctrl+Alt+B 采集抛竿前画面。", flush=True)
                     continue
+                landed_ns = time.monotonic_ns()
+                landed_sample = dry_run.sample if dry_run is not None else 0
                 after = desktop.capture_burst(titles)
                 if after.window != before.window:
                     before = None
@@ -107,6 +139,8 @@ def _capture(args: argparse.Namespace, template: np.ndarray | None) -> None:
                 if not overlay.show(review, after.window):
                     desktop.hide_marker()
                     print("游戏已失焦或窗口有变化，可以用 review 打开刚才的截图。", flush=True)
+                elif dry_run is not None:
+                    dry_run.begin(session.name, after.window, landed_sample, landed_ns, analysis)
             except (OSError, ValueError, cv2.error) as exc:
                 print(f"截图预览：{exc}", file=sys.stderr, flush=True)
 

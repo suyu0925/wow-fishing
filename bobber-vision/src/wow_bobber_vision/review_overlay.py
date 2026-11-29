@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import ctypes
 import os
+from collections.abc import Callable
 from ctypes import wintypes
 from dataclasses import dataclass
 from pathlib import Path
@@ -82,8 +83,11 @@ class ScreenshotView:
 
 
 class ReviewOverlay:
-    def __init__(self, desktop: WindowsCapture) -> None:
+    def __init__(
+        self, desktop: WindowsCapture, *, on_review: Callable[[dict | None], None] | None = None
+    ) -> None:
         self.desktop = desktop
+        self.on_review = on_review
         self.api = desktop.api
         self.gdi = ctypes.WinDLL("gdi32", use_last_error=True)
         kernel = ctypes.WinDLL("kernel32")
@@ -289,6 +293,8 @@ class ReviewOverlay:
         assert self.review is not None
         if action == "skip":
             self.close()
+            if self.on_review is not None:
+                self.on_review(None)
             return
         if action == "fix":
             self.viewing = self.picking = True
@@ -312,6 +318,8 @@ class ReviewOverlay:
             else:
                 print(f"已保存浮标复核 {record['verdict']} {record['actual_point'] or ''}", flush=True)
                 self.close()
+                if self.on_review is not None:
+                    self.on_review(record)
                 return
         self._layout()
 
