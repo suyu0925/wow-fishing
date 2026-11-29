@@ -7,6 +7,7 @@ from pathlib import Path
 
 from .config import TrainingConfigError, load_config
 from .data import audit_dataset
+from .listening import listen
 from .model import ModelContractError
 from .splitting import SplitError, create_split
 from .training import TrainingError, run_training, score_wav
@@ -38,6 +39,13 @@ def build_parser() -> argparse.ArgumentParser:
     score_parser.add_argument("--model", type=Path, required=True)
     score_parser.add_argument("--wav", type=Path, required=True)
     score_parser.set_defaults(handler=_handle_score)
+
+    listen_parser = subparsers.add_parser("listen", help="实时监听系统音频并提示上钩候选")
+    listen_parser.add_argument("--model", type=Path, required=True, help="模型目录")
+    listen_parser.add_argument("--device-index", type=int, help="WASAPI 回环设备索引")
+    listen_parser.add_argument("--overlay", action="store_true", help="显示无声屏幕提示")
+    listen_parser.add_argument("--seconds", type=float, help="监听秒数，默认按 Ctrl+C 停止")
+    listen_parser.set_defaults(handler=_handle_listen)
     return parser
 
 
@@ -114,6 +122,11 @@ def _handle_run(args: argparse.Namespace) -> int:
 def _handle_score(args: argparse.Namespace) -> int:
     result = score_wav(args.model, args.wav)
     print(json.dumps(result, ensure_ascii=False, indent=2))
+    return 0
+
+
+def _handle_listen(args: argparse.Namespace) -> int:
+    listen(args.model, args.device_index, args.overlay, args.seconds)
     return 0
 
 

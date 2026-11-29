@@ -5,6 +5,7 @@ import queue
 import threading
 import time
 import wave
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from types import ModuleType
@@ -264,14 +265,19 @@ class AudioRecorder:
     def __init__(
         self,
         device: LoopbackDevice,
-        output_dir: Path,
+        output_dir: Path | None,
         sample_rate: int,
         chunk_seconds: int,
         queue_seconds: int,
         frames_per_buffer: int = 1024,
+        *,
+        on_pcm: Callable[[bytes], None] | None = None,
     ) -> None:
+        if (output_dir is None) == (on_pcm is None):
+            raise ValueError("请指定 WAV 输出目录或 PCM 消费函数")
         self.device = device
         self.output_dir = output_dir
+        self._on_pcm = on_pcm
         self.sample_rate = sample_rate
         self.chunk_seconds = chunk_seconds
         self.queue_seconds = queue_seconds
@@ -315,15 +321,20 @@ class AudioRecorder:
     def failure(self) -> BaseException | None:
         return self._failure
 
+    @property
+    def stream_active(self) -> bool:
+        return self._stream is not None and self._stream.is_active()
+
     def start(self) -> None:
         if self._started:
             raise AudioCaptureError("录音器已经启动")
 
         self._pyaudio = _load_pyaudio()
         self._audio = self._pyaudio.PyAudio()
-        self._writer = ChunkedWaveWriter(
-            self.output_dir, self.sample_rate, self.chunk_seconds
-        )
+        if self.output_dir is not None:
+            self._writer = ChunkedWaveWriter(
+                self.output_dir, self.sample_rate, self.chunk_seconds
+            )
         self._writer_thread = threading.Thread(
             target=self._writer_loop,
             name="audio-writer",
@@ -494,20 +505,23 @@ class AudioRecorder:
         return None, self._pyaudio.paContinue
 
     def _writer_loop(self) -> None:
-        assert self._writer is not None
+        writer = self._writer
+        consume = writer.write if writer is not None else self._on_pcm
+        assert consume is not None
         try:
             while True:
                 data = self._queue.get()
                 if data is None:
                     break
-                self._writer.write(data)
+                consume(data)
         except BaseException as exc:
             self._set_failure(exc)
         finally:
-            try:
-                self._writer.close()
-            except BaseException as exc:
-                self._set_failure(exc)
+            if writer is not None:
+                try:
+                    writer.close()
+                except BaseException as exc:
+                    self._set_failure(exc)
 
     def _timeline_loop(self) -> None:
         while not self._timeline_stop.wait(0.02):

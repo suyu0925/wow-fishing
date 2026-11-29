@@ -9,6 +9,7 @@ import numpy as np
 
 SAMPLE_RATE = 16_000
 WINDOW_SAMPLES = 32_000
+SLIDING_HOP_SAMPLES = 1_600
 FRAME_SAMPLES = 400
 HOP_SAMPLES = 160
 FFT_SIZE = 512
@@ -50,7 +51,7 @@ def extract_window_features(int16_pcm: np.ndarray) -> np.ndarray:
 
 def extract_sliding_features(
     int16_pcm: np.ndarray,
-    hop_samples: int = 1_600,
+    hop_samples: int = SLIDING_HOP_SAMPLES,
     batch_size: int = 128,
 ) -> tuple[np.ndarray, np.ndarray]:
     pcm = _validate_pcm(int16_pcm)

@@ -12,6 +12,7 @@ from wow_audio_training.features import (
     extract_sliding_features,
     extract_window_features,
 )
+from wow_audio_training.listening import StreamingScorer
 from wow_audio_training.model import NumpyBiteModel, write_model
 from wow_audio_training.training import score_wav
 
@@ -82,9 +83,23 @@ class FeatureAndModelTests(unittest.TestCase):
             self.assertAlmostEqual(float(expected), model.score_features(features), places=12)
 
             wav = root / "long.wav"
-            write_wav(wav, np.concatenate((sine(500.0), sine(700.0)[:1_600])))
+            pcm = np.concatenate((sine(500.0), sine(700.0)[:1_600]))
+            write_wav(wav, pcm)
             result = score_wav(root / "model", wav)
             self.assertEqual(2, result["window_count"])
+
+            scorer = StreamingScorer(model)
+            self.assertEqual([], list(scorer.feed(pcm[:20_031].tobytes())))
+            self.assertEqual([], list(scorer.feed(pcm[20_031:31_999].tobytes())))
+            first = list(scorer.feed(pcm[31_999:32_002].tobytes()))
+            second = list(scorer.feed(pcm[32_002:].tobytes()))
+            self.assertEqual([32_000, 33_600], [end for end, _ in first + second])
+            np.testing.assert_allclose(
+                [score for _, score in first + second],
+                [row["probability"] for row in result["scores"]],
+                atol=1e-12,
+                rtol=0,
+            )
 
 
 if __name__ == "__main__":

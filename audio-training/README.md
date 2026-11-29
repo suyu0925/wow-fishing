@@ -55,6 +55,24 @@ wow-audio-trainer run --config config.json --development
 wow-audio-trainer score --model artifacts\runs\<run>\model --wav sample.wav
 ```
 
+## 游戏内实时测试
+
+在 Windows 上，从 `audio-training` 目录把采集器安装到训练工具使用的同一个虚拟环境。
+
+```powershell
+uv pip install --python .\.venv\Scripts\python.exe -e ..\audio-collector
+```
+
+把 `<run>` 换成训练输出中的目录名。启动后切回游戏，手动抛竿并对照实际的上钩声和屏幕提示。回到 PowerShell 按 Ctrl+C 结束。
+
+```powershell
+.\.venv\Scripts\wow-audio-trainer.exe listen --model "artifacts\runs\<run>\model" --overlay
+```
+
+监听默认使用系统默认播放设备，捕获该设备上的混音。游戏使用其他输出时，用 `wow-audio-collector devices` 查看索引，再给 `listen` 加上 `--device-index <索引>`。启用 `--overlay` 时可用游戏的窗口化或无边框窗口模式查看提示。
+
+监听使用导出的阈值，每段连续超阈值窗口在首次越过阈值时提示一次。漏检可以用听到的真实上钩声对照，误报可以在未抛竿时留意。控制台会记录候选时间和分数，结束时汇总窗口数、候选数、最高分和音量峰值。此入口供手动实测，只有控制台和无声屏幕提示。
+
 ## 产物
 
 每次训练生成独立运行目录，包含最终有效配置、审计快照、划分快照、代码版本和脏工作树状态、切片预测、评估指标、连续回放指标以及模型目录。
@@ -68,7 +86,7 @@ model = NumpyBiteModel.load(model_dir)
 probability = model.score_window(int16_pcm)
 ```
 
-该加载和评分路径只依赖 NumPy，不依赖 scikit-learn、joblib 或 pickle。V0 只输出每个窗口的原始概率和阈值判断，不实现连续命中、冷却或事件去抖。
+该加载和评分路径只依赖 NumPy。WAV 评分输出每个窗口的原始概率和阈值判断。
 
 ## 测试
 
