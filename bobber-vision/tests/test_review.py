@@ -2,12 +2,11 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
-from urllib.error import HTTPError
-from urllib.request import Request, urlopen
+from unittest.mock import patch
 
 from PIL import Image
 
-from wow_bobber_vision.review import ReviewServer
+from wow_bobber_vision.review import Review
 
 
 class ReviewTests(unittest.TestCase):
@@ -23,42 +22,65 @@ class ReviewTests(unittest.TestCase):
         (analysis / "candidates.json").write_text(json.dumps(report), encoding="utf-8")
         return analysis
 
-    def _feedback(self, url: str, verdict: str, point: list[int] | None = None) -> dict:
-        request = Request(
-            url + "feedback",
-            data=json.dumps({"verdict": verdict, "point": point}).encode("utf-8"),
-            headers={"Content-Type": "application/json"},
-        )
-        with urlopen(request, timeout=5) as response:
-            self.assertEqual(response.status, 201)
-            return json.load(response)
-
     def test_confirm_and_correct_append_distinct_records(self) -> None:
-        with tempfile.TemporaryDirectory() as directory, ReviewServer() as server:
+        with tempfile.TemporaryDirectory() as directory:
             analysis = self._analysis(Path(directory), [14, 22])
             raw_files = [analysis / "candidates.json", Path(directory) / "after_2.png"]
             originals = [path.read_bytes() for path in raw_files]
-            url = server.serve(analysis)
-            with urlopen(url, timeout=5) as page:
-                self.assertIn("识别正确", page.read().decode("utf-8"))
-            self.assertEqual([14, 22], self._feedback(url, "correct")["actual_point"])
-            corrected = self._feedback(url, "corrected", [63, 0])
-            self.assertEqual([63, 0], corrected["actual_point"])
-            self.assertEqual([14, 22], corrected["predicted_point"])
+            review = Review.load(analysis)
+            self.assertEqual((14, 22), review.save("correct")["actual_point"])
+            corrected = review.save("corrected", (63, 0))
+            self.assertEqual((63, 0), corrected["actual_point"])
+            self.assertEqual((14, 22), corrected["predicted_point"])
             self.assertEqual(2, len(list((analysis / "reviews").glob("*.json"))))
-            with urlopen(url + "data", timeout=5) as response:
-                self.assertEqual(corrected, json.load(response)["latest_review"])
+            self.assertEqual(json.loads(json.dumps(corrected)), review.latest())
             self.assertEqual(originals, [path.read_bytes() for path in raw_files])
 
     def test_missed_bobber_accepts_a_point_and_can_be_marked_absent(self) -> None:
-        with tempfile.TemporaryDirectory() as directory, ReviewServer() as server:
+        with tempfile.TemporaryDirectory() as directory:
             analysis = self._analysis(Path(directory), None)
-            url = server.serve(analysis)
-            for verdict, point in (("correct", None), ("corrected", [64, 2])):
-                with self.assertRaises(HTTPError) as error:
-                    self._feedback(url, verdict, point)
-                self.assertEqual(error.exception.code, 400)
-                error.exception.close()
+            review = Review.load(analysis)
+            for verdict, point in (("correct", None), ("corrected", (64, 2))):
+                with self.assertRaises(ValueError):
+                    review.save(verdict, point)
             self.assertFalse((analysis / "reviews").exists())
-            self.assertIsNone(self._feedback(url, "corrected", [22, 9])["predicted_point"])
-            self.assertIsNone(self._feedback(url, "no_bobber")["actual_point"])
+            self.assertIsNone(review.save("corrected", (22, 9))["predicted_point"])
+            self.assertIsNone(review.save("no_bobber")["actual_point"])
+
+    def test_native_review_click_maps_to_the_original_image(self) -> None:
+        import sys
+
+        if sys.platform != "win32":
+            self.skipTest("Windows review overlay")
+        from wow_bobber_vision.review_overlay import ReviewOverlay
+        from wow_bobber_vision.windows import GameWindow, WindowsCapture
+
+        with tempfile.TemporaryDirectory() as directory, WindowsCapture() as desktop:
+            review = Review.load(self._analysis(Path(directory), None))
+            window = GameWindow(1, "Fixture", (-2560, 0, 0, 1440), 144)
+            with ReviewOverlay(desktop) as overlay, patch.object(
+                desktop, "foreground_window", return_value=window
+            ):
+                def click(x: int, y: int) -> None:
+                    packed = (y << 16) | x
+                    overlay._dispatch(overlay.handle, 0x0201, 0, packed)
+                    overlay._dispatch(overlay.handle, 0x0202, 0, packed)
+                    overlay.update()
+
+                self.assertTrue(overlay.show(review, window))
+                self.assertNotIn("correct", overlay.buttons)
+                x, y, _, _ = overlay.buttons["fix"]
+                click(x + 3, y + 3)
+                self.assertNotIn("save", overlay.buttons)
+                self.assertIsNotNone(overlay.view)
+                click(*overlay.view.view_point((22, 9)))
+                x, y, _, _ = overlay.buttons["save"]
+                click(x + 3, y + 3)
+                self.assertIsNone(overlay.handle)
+                self.assertEqual([22, 9], review.latest()["actual_point"])
+
+                self.assertTrue(overlay.show(review, window))
+                with patch.object(desktop, "foreground_window", return_value=None):
+                    overlay.update()
+                self.assertIsNone(overlay.handle)
+                self.assertEqual(1, len(list((review.analysis / "reviews").glob("*.json"))))

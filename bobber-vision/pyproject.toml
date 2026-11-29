@@ -14,6 +14,3 @@ wow-bobber-vision = "wow_bobber_vision.cli:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]
-
-[tool.setuptools.package-data]
-wow_bobber_vision = ["review.html"]

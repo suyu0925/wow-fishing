@@ -65,7 +65,6 @@ class WindowsCapture:
         self._hotkeys: list[int] = []
         self._markers: list[int] = []
         self._marker_window: GameWindow | None = None
-        self._hide_after = 0.0
 
     def __enter__(self) -> WindowsCapture:
         return self
@@ -77,16 +76,14 @@ class WindowsCapture:
         self.api.SetThreadDpiAwarenessContext(self._previous_dpi)
 
     def register_hotkeys(self) -> None:
-        for hotkey_id, key in enumerate("BNJH", start=1):
+        for hotkey_id, key in enumerate("BNJ", start=1):
             # MOD_ALT | MOD_CONTROL | MOD_NOREPEAT
             if not self.api.RegisterHotKey(None, hotkey_id, 0x4003, ord(key)):
                 raise ValueError(f"无法注册 Ctrl+Alt+{key}，请关闭占用该快捷键的程序")
             self._hotkeys.append(hotkey_id)
 
     def next_hotkey(self) -> int | None:
-        if self._marker_window is not None and (
-            time.monotonic() >= self._hide_after or self._window() != self._marker_window
-        ):
+        if self._marker_window is not None and self.foreground_window() != self._marker_window:
             self.hide_marker()
         message = wintypes.MSG()
         while self.api.PeekMessageW(ctypes.byref(message), None, 0, 0, 1):
@@ -95,7 +92,7 @@ class WindowsCapture:
             self.api.DispatchMessageW(ctypes.byref(message))
         return None
 
-    def _window(self) -> GameWindow | None:
+    def foreground_window(self) -> GameWindow | None:
         handle = self.api.GetForegroundWindow()
         if not handle:
             return None
@@ -114,7 +111,7 @@ class WindowsCapture:
 
     def capture_burst(self, title_fragments: tuple[str, ...]) -> Burst:
         self.hide_marker()
-        window = self._window()
+        window = self.foreground_window()
         if window is None or not any(part in window.title.casefold() for part in title_fragments):
             raise ValueError("请先切到目标游戏窗口再按截图热键")
         frames = []
@@ -122,18 +119,18 @@ class WindowsCapture:
         for index in range(FRAMES_PER_BURST):
             if index:
                 time.sleep(0.12)
-            if self._window() != window:
+            if self.foreground_window() != window:
                 raise ValueError("截图时游戏窗口失去焦点或位置发生变化，请重试")
             timestamps.append(time.monotonic_ns())
             frame = ImageGrab.grab(bbox=window.bounds, all_screens=True)
             frames.append(frame.convert("RGB"))
-        if self._window() != window:
+        if self.foreground_window() != window:
             raise ValueError("截图时游戏窗口失去焦点或位置发生变化，请重试")
         return Burst(window, frames, timestamps)
 
     def show_marker(self, window: GameWindow, candidate: Candidate) -> bool:
         self.hide_marker()
-        if self._window() != window:
+        if self.foreground_window() != window:
             return False
         origin_x, origin_y, origin_right, origin_bottom = window.bounds
         width, height = origin_right - origin_x, origin_bottom - origin_y
@@ -166,7 +163,6 @@ class WindowsCapture:
             self.hide_marker()
             raise
         self._marker_window = window
-        self._hide_after = time.monotonic() + 4
         return True
 
     def _show_marker_part(self, x: int, y: int, width: int, height: int, style: int) -> None:

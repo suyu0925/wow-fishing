@@ -15,6 +15,7 @@ import cv2
 import numpy as np
 from PIL import Image, ImageDraw
 
+from .review import Review
 from .vision import FRAMES_PER_BURST, Candidate, Rect, detect, search_region
 
 if TYPE_CHECKING:
@@ -29,7 +30,7 @@ def main(argv: list[str] | None = None) -> int:
     capture.add_argument("--window-title", help="目标窗口标题片段，默认匹配魔兽世界")
     analyze = commands.add_parser("analyze", help="用已保存的截图重新计算候选")
     analyze.add_argument("--session", type=Path, required=True)
-    review = commands.add_parser("review", help="在浏览器复核已保存的一轮浮标识别")
+    review = commands.add_parser("review", help="打开已保存的一轮浮标识别复核窗口")
     review.add_argument("--session", type=Path, required=True)
     review.add_argument("--analysis", help="分析目录名，默认使用最近一次分析")
     for command in (capture, analyze):
@@ -37,13 +38,14 @@ def main(argv: list[str] | None = None) -> int:
         command.add_argument("--template", type=Path, help="同一游戏缩放下裁出的浮标 PNG")
     args = parser.parse_args(argv)
     try:
-        template = _load_image(args.template) if args.template is not None else None
-        if args.command == "capture":
-            _capture(args, template)
-        elif args.command == "analyze":
-            _analyze(args.session, args.roi, template)
-        else:
+        if args.command == "review":
             _review_saved(args.session, args.analysis)
+        else:
+            template = _load_image(args.template) if args.template is not None else None
+            if args.command == "capture":
+                _capture(args, template)
+            else:
+                _analyze(args.session, args.roi, template)
     except KeyboardInterrupt:
         pass
     except (OSError, ValueError, cv2.error) as exc:
@@ -55,8 +57,8 @@ def main(argv: list[str] | None = None) -> int:
 def _capture(args: argparse.Namespace, template: np.ndarray | None) -> None:
     if os.name != "nt":
         raise ValueError("窗口截图和热键需要 Windows")
+    from .review_overlay import ReviewOverlay
     from .windows import WindowsCapture
-    from .review import ReviewServer
 
     titles = ("world of warcraft", "魔兽世界")
     if args.window_title is not None:
@@ -65,29 +67,23 @@ def _capture(args: argparse.Namespace, template: np.ndarray | None) -> None:
             raise ValueError("--window-title 必须填写实际窗口标题的一部分")
         titles = (title,)
 
-    with WindowsCapture() as desktop, ReviewServer() as review:
+    with WindowsCapture() as desktop, ReviewOverlay(desktop) as overlay:
         desktop.register_hotkeys()
         print("切到游戏。Ctrl+Alt+B 采集抛竿前画面，Ctrl+Alt+N 采集浮标落水后的画面。", flush=True)
-        print("Ctrl+Alt+H 复核最近一轮。Ctrl+Alt+J 退出。", flush=True)
+        print("每轮识别后自动显示复核按钮。Ctrl+Alt+J 退出。", flush=True)
         print("保持镜头不动，截图时把鼠标移出水面。", flush=True)
         before: Burst | None = None
-        last_analysis: Path | None = None
         while True:
-            hotkey = desktop.next_hotkey()
-            if hotkey is None:
-                time.sleep(0.02)
-                continue
-            if hotkey == 3:
-                break
             try:
-                if hotkey == 4:
-                    if last_analysis is None:
-                        print("请先完成一轮截图和识别。", flush=True)
-                    else:
-                        desktop.hide_marker()
-                        review.open(last_analysis)
+                overlay.update()
+                hotkey = desktop.next_hotkey()
+                if hotkey is None:
+                    time.sleep(0.02)
                     continue
+                if hotkey == 3:
+                    break
                 if hotkey == 1:
+                    overlay.close()
                     before = None
                     before = desktop.capture_burst(titles)
                     print("已采集抛竿前画面，可以抛竿。", flush=True)
@@ -101,18 +97,25 @@ def _capture(args: argparse.Namespace, template: np.ndarray | None) -> None:
                     raise ValueError("两次截图的窗口或位置不同，请重新采集抛竿前画面")
                 session = _save_capture(args.output, before, after)
                 before = None
-                last_analysis, candidates = _analyze(session, args.roi, template)
+                analysis, candidates = _analyze(session, args.roi, template)
+                review = Review.load(analysis)
                 if candidates:
-                    if desktop.show_marker(after.window, candidates[0]):
-                        print("已显示候选标记，约 4 秒后消失。", flush=True)
-                    else:
-                        print("游戏已失焦或窗口有变化，请查看上方预览图。", flush=True)
+                    try:
+                        desktop.show_marker(after.window, candidates[0])
+                    except OSError as exc:
+                        print(f"无法绘制候选十字，可在修正位置中查看：{exc}", file=sys.stderr)
+                if not overlay.show(review, after.window):
+                    desktop.hide_marker()
+                    print("游戏已失焦或窗口有变化，可以用 review 打开刚才的截图。", flush=True)
             except (OSError, ValueError, cv2.error) as exc:
                 print(f"截图预览：{exc}", file=sys.stderr, flush=True)
 
 
 def _review_saved(session: Path, name: str | None) -> None:
-    from .review import ReviewServer
+    if os.name != "nt":
+        raise ValueError("复核窗口需要 Windows")
+    from .review_overlay import ReviewOverlay
+    from .windows import WindowsCapture
 
     analyses = session / "analyses"
     if name is not None:
@@ -124,11 +127,12 @@ def _review_saved(session: Path, name: str | None) -> None:
         if not reports:
             raise ValueError("找不到已保存的分析，请先运行 analyze")
         analysis = max(reports, key=lambda path: (path.stat().st_mtime_ns, path.parent.name)).parent
-    with ReviewServer() as review:
-        review.open(analysis)
-        print("在浏览器保存复核结果，按 Ctrl+C 关闭复核服务。", flush=True)
-        while True:
-            time.sleep(0.25)
+    with WindowsCapture() as desktop, ReviewOverlay(desktop) as overlay:
+        overlay.show(Review.load(analysis))
+        while overlay.handle is not None:
+            desktop.next_hotkey()
+            overlay.update()
+            time.sleep(0.02)
 
 
 def _new_directory(parent: Path) -> Path:
