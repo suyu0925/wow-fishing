@@ -6,13 +6,14 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
-from wow_bobber_vision.dry_run import DryRun
+from wow_bobber_vision.pickup_timing import PickupTiming
 
 
 class DryRunTests(unittest.TestCase):
     def test_pickup_is_current_fresh_and_once_per_round(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
-            simulation = DryRun.__new__(DryRun)
+            simulation = PickupTiming.__new__(PickupTiming)
+            simulation.pickup = None
             simulation.desktop = Mock()
             simulation.desktop.show_marker.return_value = True
             window = SimpleNamespace(bounds=(10, 20, 810, 620))
@@ -30,7 +31,7 @@ class DryRunTests(unittest.TestCase):
                 current_sample=33_600, failure=None, stream_active=True,
             )
 
-            with patch("wow_bobber_vision.dry_run.time.monotonic_ns", return_value=2_000_000_000):
+            with patch("wow_bobber_vision.pickup_timing.time.monotonic_ns", return_value=2_000_000_000):
                 simulation.begin("first", window, 3_200, 1_000_000_000, Path(directory))
                 simulation.scores.append((35_200, 0.99, True))
                 simulation.update()

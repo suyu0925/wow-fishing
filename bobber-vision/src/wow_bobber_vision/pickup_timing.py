@@ -12,6 +12,7 @@ from .vision import Candidate
 
 if TYPE_CHECKING:
     from .windows import GameWindow, WindowsCapture
+    from .windows_pickup import WindowsPickup
 
 
 @dataclass
@@ -27,10 +28,10 @@ class FishingRound:
     peak_score: float | None = None
 
 
-class DryRun:
+class PickupTiming:
     def __init__(
         self, desktop: WindowsCapture, model_dir: Path, device_index: int | None,
-        timeout: float, log_path: Path,
+        timeout: float, log_path: Path, *, pickup: WindowsPickup | None = None,
     ) -> None:
         try:
             from wow_audio_collector.audio import AudioRecorder, choose_loopback_device, discover_loopback_devices
@@ -42,6 +43,8 @@ class DryRun:
             raise ValueError("拾取模拟需要在当前虚拟环境安装 audio-collector 和 audio-training") from exc
 
         self.desktop = desktop
+        self.pickup = pickup
+        self.completed = False
         self.model = NumpyBiteModel.load(model_dir)
         self.device = choose_loopback_device(discover_loopback_devices(), device_index)
         self.sample_rate = SAMPLE_RATE
@@ -67,17 +70,18 @@ class DryRun:
             self.device, None, SAMPLE_RATE, chunk_seconds=60, queue_seconds=2, on_pcm=on_pcm,
         )
 
-    def __enter__(self) -> DryRun:
+    def __enter__(self) -> PickupTiming:
         try:
             self.overlay.start()
             self.recorder.start()
             self.started_ns = time.monotonic_ns()
             self._write("run_started", device_index=self.device.index, device_name=self.device.name,
-                        threshold=self.model.threshold, timeout_seconds=self.timeout_ns / 1e9)
+                        threshold=self.model.threshold, timeout_seconds=self.timeout_ns / 1e9,
+                        mode="pickup" if self.pickup is not None else "dry-run")
         except BaseException:
             self.__exit__(None, None, None)
             raise
-        print(f"模拟日志 {self.log_path.resolve()}")
+        print(f"运行日志 {self.log_path.resolve()}")
         print(f"监听 [{self.device.index}] {self.device.name}，阈值 {self.model.threshold:.6f}", flush=True)
         return self
 
@@ -156,6 +160,8 @@ class DryRun:
             sample, score, rising = self.scores.popleft()
             if current is not None:
                 self._score(current, sample, score, rising)
+                if self.round is None:
+                    break
         return reason
 
     def _score(self, current: FishingRound, sample: int, score: float, rising: bool) -> None:
@@ -174,8 +180,12 @@ class DryRun:
             return
         assert current.point is not None
         current.pickup_sample = sample
-        self._write("simulated_pickup", audio_sample=sample, score=score, point=current.point,
+        self._write("pickup_requested" if self.pickup is not None else "simulated_pickup",
+                    audio_sample=sample, score=score, point=current.point,
                     audio_age_ms=round(1000 * audio_age / self.sample_rate, 1))
+        if self.pickup is not None:
+            self._execute_pickup(current, sample)
+            return
         x, y = current.point
         if self.desktop.show_marker(
             current.window, Candidate("dry_run", (x, y, x + 1, y + 1), current.point, score),
@@ -183,6 +193,28 @@ class DryRun:
         ):
             self.overlay.show(f"模拟拾取  {score:.3f}", "positive")
         print(f"模拟拾取 {current.point}，上钩分数 {score:.4f}", flush=True)
+
+    def _execute_pickup(self, current: FishingRound, sample: int) -> None:
+        from .windows_pickup import PickupBlocked
+
+        assert self.pickup is not None and current.point is not None
+        remaining_samples = max(0, self.sample_rate // 2 - (self.sample - sample))
+        fresh_until_ns = time.monotonic_ns() + remaining_samples * 1_000_000_000 // self.sample_rate
+        deadline = min(current.deadline_ns, fresh_until_ns)
+        try:
+            screen_point = self.pickup.click(current.window, current.point, deadline)
+        except PickupBlocked as exc:
+            self._write("pickup_blocked", reason=str(exc))
+            self.finish("pickup_blocked")
+            print(f"已取消拾取：{exc}", flush=True)
+        except (OSError, RuntimeError) as exc:
+            self._write("pickup_failed", reason=str(exc))
+            self.finish("pickup_failed")
+            raise
+        else:
+            self._write("pickup_sent", point=current.point, screen_point=screen_point)
+            self.finish("pickup_sent")
+            print("已发送一次拾取右键，请查看游戏中的拾取结果。", flush=True)
 
     def finish(self, reason: str) -> None:
         current = self.round
@@ -192,9 +224,11 @@ class DryRun:
         if current.pickup_sample is not None and current.manual_sample is not None:
             offset = round(1000 * (current.pickup_sample - current.manual_sample) / self.sample_rate, 1)
         self._write("round_finished", reason=reason, armed=current.armed_sample is not None,
-                    peak_score=current.peak_score, simulated=current.pickup_sample is not None,
+                    peak_score=current.peak_score,
+                    simulated=self.pickup is None and current.pickup_sample is not None,
                     manual_marked=current.manual_sample is not None, relative_to_manual_ms=offset)
         self.round = None
+        self.completed = True
         self.desktop.hide_marker()
 
     def _write(self, kind: str, **details: object) -> None:

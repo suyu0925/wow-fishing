@@ -20,6 +20,8 @@ uv pip install --python .\.venv\Scripts\python.exe -e .
 
 每轮在 `artifacts/captures` 下生成独立目录，内含抛竿前后三张 PNG 和 `capture.json`。每次分析生成独立子目录，包含 `preview.png` 和 `candidates.json`。预览图用黄框显示搜索区，绿色显示画面差分候选，蓝色显示模板候选。十字是拟点击点，得分供同一种方法比较候选。
 
+仓库内的默认产物目录是 `bobber-vision/artifacts`，从仓库根目录启动也会写入这里。显式指定 `--output` 或 `--log-dir` 时使用你提供的路径。
+
 ## 复核和标注真实位置
 
 - 十字落在浮标上时，点 **识别正确**。
@@ -64,3 +66,15 @@ uv pip install --python .\.venv\Scripts\python.exe -e ..\audio-collector -e ..\a
 模拟复用导出的阈值，每轮最多提示一次。默认从按下 **Ctrl+Alt+N** 起等待 20 秒，可用 `--round-timeout` 调整。只接受落水截图键之后采集的完整 2 秒音频窗口，因此落水后的最初 2 秒不用于触发。切走游戏、移动或调整窗口、跳过复核、确认无浮标或开始下一轮都会结束当前轮。
 
 每次运行生成 `artifacts/dry-runs/<运行目录>/events.jsonl`。日志保存人工上钩时间、拟拾取的窗口结束时间、模型分数、点位和回合结果。两种时间都记录时，`relative_to_manual_ms` 表示模拟音频窗口结束相对人工按键的偏移，包含人工反应时间。默认监听系统默认输出，可用 `--device-index` 指定回环设备。
+
+## 单轮自动拾取
+
+在 `bobber-vision` 目录运行，将 `<训练目录>` 换成你的模型所在目录。
+
+```powershell
+.\.venv\Scripts\wow-bobber-vision.exe pickup --model "..\audio-training\artifacts\runs\<训练目录>\model" --template ".\artifacts\bobber-template.png"
+```
+
+按 **Ctrl+Alt+B**，手动抛竿，等浮标落水后按 **Ctrl+Alt+N**。在游戏覆盖层确认或修正点位，随后保持镜头不动并松开鼠标键和修饰键。模型检测到上钩后，程序会在确认点发送一次右键并退出。可用 **Ctrl+Alt+J** 急停。
+
+默认等待上限是 20 秒。超时、窗口失焦或点位被其他窗口遮住时结束本轮。运行记录写入 `artifacts/pickups/<运行目录>/events.jsonl`，其中 `pickup_sent` 表示 Windows 接收了右键按下和松开。拾取结果可在游戏里查看。

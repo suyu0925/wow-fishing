@@ -1,6 +1,7 @@
 import json
 import tempfile
 import unittest
+from unittest.mock import patch
 from pathlib import Path
 
 import numpy as np
@@ -11,6 +12,19 @@ from wow_bobber_vision.vision import detect, search_region
 
 
 class PreviewTests(unittest.TestCase):
+    def test_live_output_defaults_to_module_artifacts_from_any_working_directory(self) -> None:
+        artifacts = Path(__file__).resolve().parents[1] / "artifacts"
+        with tempfile.TemporaryDirectory() as elsewhere, patch(
+            "wow_bobber_vision.cli.Path.cwd", return_value=Path(elsewhere)
+        ), patch("wow_bobber_vision.cli._capture") as capture:
+            for command, logs in (("capture", None), ("dry-run", "dry-runs"), ("pickup", "pickups")):
+                args = [command] if logs is None else [command, "--model", "example"]
+                self.assertEqual(0, main(args))
+                parsed, _ = capture.call_args.args
+                self.assertEqual(artifacts / "captures", parsed.output)
+                if logs is not None:
+                    self.assertEqual(artifacts / logs, parsed.log_dir)
+
     def setUp(self) -> None:
         baseline = np.full((270, 480, 3), (34, 62, 82), dtype=np.uint8)
         self.before = [baseline.copy() for _ in range(3)]

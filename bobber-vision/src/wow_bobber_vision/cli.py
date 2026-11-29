@@ -24,24 +24,34 @@ if TYPE_CHECKING:
     from .windows import Burst
 
 
+def _artifact_root() -> Path:
+    source_root = Path(__file__).resolve().parents[2]
+    if source_root.name == "bobber-vision" and (source_root / "pyproject.toml").is_file():
+        return source_root / "artifacts"
+    return Path.cwd() / "artifacts"
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="wow-bobber-vision", description="浮标定位预览")
     commands = parser.add_subparsers(dest="command", required=True)
     capture = commands.add_parser("capture", help="用热键采集并预览浮标候选")
     dry_run = commands.add_parser("dry-run", help="手动抛竿并模拟本轮拾取时机")
-    for live in (capture, dry_run):
-        live.add_argument("--output", type=Path, default=Path("artifacts/captures"))
+    pickup = commands.add_parser("pickup", help="手动抛竿并尝试一次真实右键拾取")
+    artifacts = _artifact_root()
+    for live in (capture, dry_run, pickup):
+        live.add_argument("--output", type=Path, default=artifacts / "captures")
         live.add_argument("--window-title", help="目标窗口标题片段，默认匹配魔兽世界")
-    dry_run.add_argument("--model", type=Path, required=True, help="已导出的音频模型目录")
-    dry_run.add_argument("--device-index", type=int, help="WASAPI 回环设备索引")
-    dry_run.add_argument("--round-timeout", type=float, default=20, help="落水截图后等待的秒数")
-    dry_run.add_argument("--log-dir", type=Path, default=Path("artifacts/dry-runs"))
+    for timing, log_folder in ((dry_run, "dry-runs"), (pickup, "pickups")):
+        timing.add_argument("--model", type=Path, required=True, help="已导出的音频模型目录")
+        timing.add_argument("--device-index", type=int, help="WASAPI 回环设备索引")
+        timing.add_argument("--round-timeout", type=float, default=20, help="落水截图后等待的秒数")
+        timing.add_argument("--log-dir", type=Path, default=artifacts / log_folder)
     analyze = commands.add_parser("analyze", help="用已保存的截图重新计算候选")
     analyze.add_argument("--session", type=Path, required=True)
     review = commands.add_parser("review", help="打开已保存的一轮浮标识别复核窗口")
     review.add_argument("--session", type=Path, required=True)
     review.add_argument("--analysis", help="分析目录名，默认使用最近一次分析")
-    for command in (capture, dry_run, analyze):
+    for command in (capture, dry_run, pickup, analyze):
         command.add_argument("--roi", type=int, nargs=4, metavar=("X", "Y", "W", "H"))
         command.add_argument("--template", type=Path, help="同一游戏缩放下裁出的浮标 PNG")
     args = parser.parse_args(argv)
@@ -50,7 +60,7 @@ def main(argv: list[str] | None = None) -> int:
             _review_saved(args.session, args.analysis)
         else:
             template = _load_image(args.template) if args.template is not None else None
-            if args.command in {"capture", "dry-run"}:
+            if args.command in {"capture", "dry-run", "pickup"}:
                 _capture(args, template)
             else:
                 _analyze(args.session, args.roi, template)
@@ -77,42 +87,64 @@ def _capture(args: argparse.Namespace, template: np.ndarray | None) -> None:
 
     with ExitStack() as stack:
         desktop = stack.enter_context(WindowsCapture())
-        dry_run = None
-        if args.command == "dry-run":
-            from .dry_run import DryRun
+        timing = None
+        pickup = None
+        if args.command in {"dry-run", "pickup"}:
+            from .pickup_timing import PickupTiming
 
             if not math.isfinite(args.round_timeout) or args.round_timeout <= 0:
                 raise ValueError("--round-timeout 必须是有限的正数")
-            dry_run = stack.enter_context(DryRun(
+            if args.command == "pickup":
+                from .windows_pickup import WindowsPickup
+
+                pickup = stack.enter_context(WindowsPickup(desktop))
+            timing = stack.enter_context(PickupTiming(
                 desktop, args.model, args.device_index, args.round_timeout,
-                _new_directory(args.log_dir) / "events.jsonl",
+                _new_directory(args.log_dir) / "events.jsonl", pickup=pickup,
             ))
-            print("确认点位后等待模拟拾取。Ctrl+Alt+K 可记录听到真实上钩的时间。", flush=True)
+            if pickup is None:
+                print("确认点位后等待模拟拾取。Ctrl+Alt+K 可记录听到真实上钩的时间。", flush=True)
+            else:
+                print("单轮实拾取。确认点位后，上钩时发送一次右键，随后退出。", flush=True)
         overlay = stack.enter_context(ReviewOverlay(
-            desktop, on_review=dry_run.review if dry_run is not None else None
+            desktop, on_review=timing.review if timing is not None else None
         ))
-        desktop.register_hotkeys(include_bite=dry_run is not None)
+        desktop.register_hotkeys(
+            include_bite=args.command == "dry-run", stop_on_main=pickup is None,
+        )
         print("切到游戏。Ctrl+Alt+B 采集抛竿前画面，Ctrl+Alt+N 采集浮标落水后的画面。", flush=True)
         print("每轮识别后自动显示复核按钮。Ctrl+Alt+J 退出。", flush=True)
         print("保持镜头不动，截图时把鼠标移出水面。", flush=True)
         before: Burst | None = None
         while True:
-            if dry_run is not None and dry_run.update():
-                overlay.close()
+            if pickup is not None and pickup.stopped.is_set():
+                timing.finish("emergency_stop")
+                print("已急停。", flush=True)
+                break
+            if pickup is not None and timing.completed:
+                break
             try:
                 overlay.update()
                 hotkey = desktop.next_hotkey()
-                if hotkey is None:
-                    time.sleep(0.02)
-                    continue
-                if hotkey == 3:
-                    break
-                if hotkey == 4 and dry_run is not None:
-                    dry_run.mark_bite()
-                    continue
+            except (OSError, ValueError) as exc:
+                print(f"截图预览：{exc}", file=sys.stderr, flush=True)
+                continue
+            if hotkey is None:
+                if timing is not None and timing.update():
+                    overlay.close()
+                time.sleep(0.02)
+                continue
+            if hotkey == 3:
+                break
+            if hotkey == 4 and timing is not None:
+                timing.mark_bite()
+                continue
+            try:
                 if hotkey == 1:
-                    if dry_run is not None:
-                        dry_run.finish("new_round")
+                    if timing is not None:
+                        timing.finish("new_round")
+                        if pickup is not None and timing.completed:
+                            break
                     overlay.close()
                     before = None
                     before = desktop.capture_burst(titles)
@@ -122,7 +154,7 @@ def _capture(args: argparse.Namespace, template: np.ndarray | None) -> None:
                     print("请先按 Ctrl+Alt+B 采集抛竿前画面。", flush=True)
                     continue
                 landed_ns = time.monotonic_ns()
-                landed_sample = dry_run.sample if dry_run is not None else 0
+                landed_sample = timing.sample if timing is not None else 0
                 after = desktop.capture_burst(titles)
                 if after.window != before.window:
                     before = None
@@ -139,8 +171,8 @@ def _capture(args: argparse.Namespace, template: np.ndarray | None) -> None:
                 if not overlay.show(review, after.window):
                     desktop.hide_marker()
                     print("游戏已失焦或窗口有变化，可以用 review 打开刚才的截图。", flush=True)
-                elif dry_run is not None:
-                    dry_run.begin(session.name, after.window, landed_sample, landed_ns, analysis)
+                elif timing is not None:
+                    timing.begin(session.name, after.window, landed_sample, landed_ns, analysis)
             except (OSError, ValueError, cv2.error) as exc:
                 print(f"截图预览：{exc}", file=sys.stderr, flush=True)
 

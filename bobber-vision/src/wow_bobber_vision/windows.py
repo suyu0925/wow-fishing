@@ -76,12 +76,14 @@ class WindowsCapture:
             self.api.UnregisterHotKey(None, hotkey_id)
         self.api.SetThreadDpiAwarenessContext(self._previous_dpi)
 
-    def register_hotkeys(self, *, include_bite: bool = False) -> None:
+    def register_hotkeys(self, *, include_bite: bool = False, stop_on_main: bool = True) -> None:
         for hotkey_id, key in enumerate("BNJK" if include_bite else "BNJ", start=1):
+            if key == "J" and not stop_on_main:
+                continue
             # MOD_ALT | MOD_CONTROL | MOD_NOREPEAT
             if not self.api.RegisterHotKey(None, hotkey_id, 0x4003, ord(key)):
                 if key == "K":
-                    print("Ctrl+Alt+K 已被占用，本次可以模拟拾取，人工时间标记不可用。", flush=True)
+                    print("Ctrl+Alt+K 已被占用，本次无法记录人工上钩时间。", flush=True)
                     continue
                 raise ValueError(f"无法注册 Ctrl+Alt+{key}，请关闭占用该快捷键的程序")
             self._hotkeys.append(hotkey_id)
