@@ -18,10 +18,20 @@ import numpy as np
 from PIL import Image, ImageDraw
 
 from .review import Review
-from .vision import FRAMES_PER_BURST, Candidate, Rect, detect, search_region
+from .vision import FRAMES_PER_BURST, Candidate, Rect, confirmed_landing, detect, search_region
 
 if TYPE_CHECKING:
-    from .windows import Burst
+    from .pickup_timing import PickupTiming
+    from .review_overlay import ReviewOverlay
+    from .windows import Burst, WindowsCapture
+    from .windows_pickup import WindowsPickup
+
+
+RECOVERABLE_ROUND_ENDS = {
+    "no_bobber": "未找到浮标",
+    "landing_not_captured": "未捕获浮标落水画面",
+    "timeout": "超时",
+}
 
 
 def _artifact_root() -> Path:
@@ -37,11 +47,17 @@ def main(argv: list[str] | None = None) -> int:
     capture = commands.add_parser("capture", help="用热键采集并预览浮标候选")
     dry_run = commands.add_parser("dry-run", help="手动抛竿并模拟本轮拾取时机")
     pickup = commands.add_parser("pickup", help="手动抛竿并尝试一次真实右键拾取")
+    cast = commands.add_parser("cast", help="自动连续抛竿、定位并尝试拾取")
+    cast.add_argument("--cast-key", required=True, help="游戏中绑定钓鱼的按键，例如 F8 或 middle（鼠标中键）")
+    cast.add_argument(
+        "--rounds", type=int, default=1,
+        help="自动抛竿轮数，默认 1，设置为 0 表示无限循环",
+    )
     artifacts = _artifact_root()
-    for live in (capture, dry_run, pickup):
+    for live in (capture, dry_run, pickup, cast):
         live.add_argument("--output", type=Path, default=artifacts / "captures")
         live.add_argument("--window-title", help="目标窗口标题片段，默认匹配魔兽世界")
-    for timing, log_folder in ((dry_run, "dry-runs"), (pickup, "pickups")):
+    for timing, log_folder in ((dry_run, "dry-runs"), (pickup, "pickups"), (cast, "casts")):
         timing.add_argument("--model", type=Path, required=True, help="已导出的音频模型目录")
         timing.add_argument("--device-index", type=int, help="WASAPI 回环设备索引")
         timing.add_argument("--round-timeout", type=float, default=20, help="落水截图后等待的秒数")
@@ -51,16 +67,18 @@ def main(argv: list[str] | None = None) -> int:
     review = commands.add_parser("review", help="打开已保存的一轮浮标识别复核窗口")
     review.add_argument("--session", type=Path, required=True)
     review.add_argument("--analysis", help="分析目录名，默认使用最近一次分析")
-    for command in (capture, dry_run, pickup, analyze):
+    for command in (capture, dry_run, pickup, cast, analyze):
         command.add_argument("--roi", type=int, nargs=4, metavar=("X", "Y", "W", "H"))
         command.add_argument("--template", type=Path, help="同一游戏缩放下裁出的浮标 PNG")
     args = parser.parse_args(argv)
     try:
+        if args.command == "cast" and args.rounds < 0:
+            raise ValueError("--rounds 必须是非负整数，0 表示无限循环")
         if args.command == "review":
             _review_saved(args.session, args.analysis)
         else:
             template = _load_image(args.template) if args.template is not None else None
-            if args.command in {"capture", "dry-run", "pickup"}:
+            if args.command != "analyze":
                 _capture(args, template)
             else:
                 _analyze(args.session, args.roi, template)
@@ -89,39 +107,53 @@ def _capture(args: argparse.Namespace, template: np.ndarray | None) -> None:
         desktop = stack.enter_context(WindowsCapture())
         timing = None
         pickup = None
-        if args.command in {"dry-run", "pickup"}:
+        binding = None
+        if args.command in {"dry-run", "pickup", "cast"}:
             from .pickup_timing import PickupTiming
 
             if not math.isfinite(args.round_timeout) or args.round_timeout <= 0:
                 raise ValueError("--round-timeout 必须是有限的正数")
-            if args.command == "pickup":
-                from .windows_pickup import WindowsPickup
+            if args.command in {"pickup", "cast"}:
+                from .windows_pickup import WindowsPickup, cast_key
 
+                if args.command == "cast":
+                    binding = cast_key(args.cast_key)
                 pickup = stack.enter_context(WindowsPickup(desktop))
             timing = stack.enter_context(PickupTiming(
                 desktop, args.model, args.device_index, args.round_timeout,
                 _new_directory(args.log_dir) / "events.jsonl", pickup=pickup,
+                cast_binding=args.cast_key.upper() if binding is not None else None,
             ))
             if pickup is None:
                 print("确认点位后等待模拟拾取。Ctrl+Alt+K 可记录听到真实上钩的时间。", flush=True)
-            else:
+            elif binding is None:
                 print("单轮实拾取。确认点位后，上钩时发送一次右键，随后退出。", flush=True)
         overlay = stack.enter_context(ReviewOverlay(
             desktop, on_review=timing.review if timing is not None else None
         ))
         desktop.register_hotkeys(
             include_bite=args.command == "dry-run", stop_on_main=pickup is None,
+            include_landing=binding is None,
         )
-        print("切到游戏。Ctrl+Alt+B 采集抛竿前画面，Ctrl+Alt+N 采集浮标落水后的画面。", flush=True)
-        print("每轮识别后自动显示复核按钮。Ctrl+Alt+J 退出。", flush=True)
+        if binding is not None:
+            rounds_text = "无限循环" if args.rounds == 0 else f"最多 {args.rounds} 轮"
+            print(
+                f"切到游戏，按 Ctrl+Alt+B 启动自动钓鱼（{rounds_text}）。"
+                f"抛竿键 {args.cast_key.upper()}，Ctrl+Alt+J 急停。",
+                flush=True,
+            )
+        else:
+            print("切到游戏。Ctrl+Alt+B 采集抛竿前画面，Ctrl+Alt+N 采集浮标落水后的画面。", flush=True)
+            print("每轮识别后自动显示复核按钮。Ctrl+Alt+J 退出。", flush=True)
         print("保持镜头不动，截图时把鼠标移出水面。", flush=True)
         before: Burst | None = None
+        rounds_started = 0
         while True:
             if pickup is not None and pickup.stopped.is_set():
                 timing.finish("emergency_stop")
                 print("已急停。", flush=True)
                 break
-            if pickup is not None and timing.completed:
+            if pickup is not None and timing.completed and binding is None:
                 break
             try:
                 overlay.update()
@@ -130,14 +162,57 @@ def _capture(args: argparse.Namespace, template: np.ndarray | None) -> None:
                 print(f"截图预览：{exc}", file=sys.stderr, flush=True)
                 continue
             if hotkey is None:
-                if timing is not None and timing.update():
+                if timing is not None and timing.update() and binding is None:
                     overlay.close()
+                if binding is not None and timing.completed:
+                    reason = timing.last_finish_reason
+                    recovery_message = RECOVERABLE_ROUND_ENDS.get(reason)
+                    if reason != "pickup_sent" and recovery_message is None:
+                        print(f"本轮已停止：{reason}", flush=True)
+                        break
+                    if args.rounds != 0 and rounds_started >= args.rounds:
+                        print(f"已达到 {rounds_started} 轮运行上限。", flush=True)
+                        break
+                    if pickup.stopped.is_set():
+                        continue
+                    assert before is not None
+                    overlay.close()
+                    if recovery_message is not None:
+                        print(f"第 {rounds_started} 轮{recovery_message}，准备重新抛竿。", flush=True)
+                        timing.loop_recovering(reason, rounds_started)
+                    try:
+                        next_before = desktop.capture_burst(titles)
+                    except (OSError, ValueError) as exc:
+                        timing.loop_stopped("capture_failed", detail=str(exc))
+                        print(f"无法采集下一轮抛竿前画面，{exc}", file=sys.stderr, flush=True)
+                        break
+                    if next_before.window != before.window:
+                        timing.loop_stopped("window_changed")
+                        print("游戏窗口已变化，已停止自动抛竿。", flush=True)
+                        break
+                    before = next_before
+                    rounds_started += 1
+                    timing.loop_started(rounds_started)
+                    _automatic_round(args, template, titles, desktop, overlay, timing, pickup, before, binding)
                 time.sleep(0.02)
                 continue
             if hotkey == 3:
                 break
             if hotkey == 4 and timing is not None:
                 timing.mark_bite()
+                continue
+            if binding is not None:
+                assert timing is not None and pickup is not None
+                if hotkey == 1 and rounds_started == 0:
+                    try:
+                        before = desktop.capture_burst(titles)
+                    except (OSError, ValueError) as exc:
+                        print(f"无法采集抛竿前画面，{exc}", file=sys.stderr, flush=True)
+                        continue
+                    rounds_started += 1
+                    print(f"开始第 {rounds_started} 轮自动抛竿。", flush=True)
+                    timing.loop_started(rounds_started)
+                    _automatic_round(args, template, titles, desktop, overlay, timing, pickup, before, binding)
                 continue
             try:
                 if hotkey == 1:
@@ -162,19 +237,90 @@ def _capture(args: argparse.Namespace, template: np.ndarray | None) -> None:
                 session = _save_capture(args.output, before, after)
                 before = None
                 analysis, candidates = _analyze(session, args.roi, template)
-                review = Review.load(analysis)
-                if candidates:
-                    try:
-                        desktop.show_marker(after.window, candidates[0])
-                    except OSError as exc:
-                        print(f"无法绘制候选十字，可在修正位置中查看：{exc}", file=sys.stderr)
-                if not overlay.show(review, after.window):
-                    desktop.hide_marker()
-                    print("游戏已失焦或窗口有变化，可以用 review 打开刚才的截图。", flush=True)
-                elif timing is not None:
+                if _offer_review(desktop, overlay, after, analysis, candidates) and timing is not None:
                     timing.begin(session.name, after.window, landed_sample, landed_ns, analysis)
             except (OSError, ValueError, cv2.error) as exc:
                 print(f"截图预览：{exc}", file=sys.stderr, flush=True)
+
+
+def _offer_review(
+    desktop: WindowsCapture, overlay: ReviewOverlay, after: Burst,
+    analysis: Path, candidates: list[Candidate],
+) -> bool:
+    review = Review.load(analysis)
+    if candidates:
+        try:
+            desktop.show_marker(after.window, candidates[0])
+        except OSError as exc:
+            print(f"无法绘制候选十字，可在修正位置中查看，{exc}", file=sys.stderr)
+    if overlay.show(review, after.window):
+        return True
+    desktop.hide_marker()
+    print("游戏已失焦或窗口有变化，可以用 review 打开刚才的截图。", flush=True)
+    return False
+
+
+def _automatic_round(
+    args: argparse.Namespace, template: np.ndarray | None, titles: tuple[str, ...],
+    desktop: WindowsCapture, overlay: ReviewOverlay, timing: PickupTiming,
+    pickup: WindowsPickup, before: Burst, binding: int,
+) -> None:
+    baseline = [np.asarray(frame) for frame in before.frames]
+    height, width = baseline[0].shape[:2]
+    roi = search_region(width, height, args.roi)
+    # Validate the template before sending a key.
+    if template is not None:
+        detect(baseline, baseline, roi, template)
+    session = _new_directory(args.output)
+    if not timing.cast(session.name, before.window, binding):
+        return
+    print("已发送抛竿键，正在查找浮标。", flush=True)
+    timing.overlay.show("已发送抛竿键，正在查找浮标", "info")
+    search_until = time.monotonic_ns() + 4_000_000_000
+    candidate = None
+    after = None
+    while time.monotonic_ns() < search_until:
+        if pickup.stopped.is_set() or timing.update():
+            return
+        try:
+            after = desktop.capture_burst(titles)
+        except (ValueError, OSError) as exc:
+            timing.locating_finished(str(exc))
+            timing.finish("capture_failed")
+            print(f"已结束本轮，{exc}", flush=True)
+            return
+        if after.window != before.window:
+            timing.finish("window_changed")
+            return
+        landed_ns, landed_sample = time.monotonic_ns(), timing.sample
+        if template is not None:
+            frames = [np.asarray(frame) for frame in after.frames]
+            candidates, changed = detect(baseline, frames, roi, template)
+            candidate = confirmed_landing(baseline, frames, roi, template, candidates, changed)
+            if candidate is not None:
+                break
+        pickup.stopped.wait(0.06)
+    if pickup.stopped.is_set():
+        return
+    if after is None:
+        timing.finish("landing_not_captured")
+        return
+
+    timing.locating_finished("confirmed" if candidate is not None else "review_required")
+    if candidate is None:
+        print("本轮已抛竿，浮标定位需要复核，请在游戏覆盖层确认位置。", flush=True)
+    _write_capture(session, before, after)
+    analysis, candidates = _analyze(session, args.roi, template)
+    timing.begin(session.name, after.window, landed_sample, landed_ns, analysis)
+    if candidate is not None:
+        timing.arm(candidate.point, score=candidate.score)
+        if timing.round is not None:
+            try:
+                desktop.show_marker(after.window, candidate, seconds=1.0)
+            except OSError as exc:
+                print(f"无法绘制候选十字，{exc}", file=sys.stderr)
+    elif not _offer_review(desktop, overlay, after, analysis, candidates):
+        timing.finish("window_changed")
 
 
 def _review_saved(session: Path, name: str | None) -> None:
@@ -210,6 +356,11 @@ def _new_directory(parent: Path) -> Path:
 
 def _save_capture(parent: Path, before: Burst, after: Burst) -> Path:
     directory = _new_directory(parent)
+    _write_capture(directory, before, after)
+    return directory
+
+
+def _write_capture(directory: Path, before: Burst, after: Burst) -> None:
     left, top, right, bottom = before.window.bounds
     _write_json(directory / "capture.json", {
         "schema_version": 1,
@@ -223,7 +374,6 @@ def _save_capture(parent: Path, before: Burst, after: Burst) -> Path:
     for phase, burst in (("before", before), ("after", after)):
         for index, frame in enumerate(burst.frames, start=1):
             frame.save(directory / f"{phase}_{index}.png", compress_level=3)
-    return directory
 
 
 def _load_image(path: Path) -> np.ndarray:

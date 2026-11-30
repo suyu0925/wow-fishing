@@ -15,6 +15,9 @@ if TYPE_CHECKING:
     from .windows_pickup import WindowsPickup
 
 
+PICKUP_WAIT_SECONDS = 0.5
+
+
 @dataclass
 class FishingRound:
     id: str
@@ -32,6 +35,7 @@ class PickupTiming:
     def __init__(
         self, desktop: WindowsCapture, model_dir: Path, device_index: int | None,
         timeout: float, log_path: Path, *, pickup: WindowsPickup | None = None,
+        cast_binding: str | None = None,
     ) -> None:
         try:
             from wow_audio_collector.audio import AudioRecorder, choose_loopback_device, discover_loopback_devices
@@ -44,7 +48,9 @@ class PickupTiming:
 
         self.desktop = desktop
         self.pickup = pickup
+        self.cast_binding = cast_binding
         self.completed = False
+        self.last_finish_reason: str | None = None
         self.model = NumpyBiteModel.load(model_dir)
         self.device = choose_loopback_device(discover_loopback_devices(), device_index)
         self.sample_rate = SAMPLE_RATE
@@ -77,7 +83,9 @@ class PickupTiming:
             self.started_ns = time.monotonic_ns()
             self._write("run_started", device_index=self.device.index, device_name=self.device.name,
                         threshold=self.model.threshold, timeout_seconds=self.timeout_ns / 1e9,
-                        mode="pickup" if self.pickup is not None else "dry-run")
+                        mode=("cast" if self.cast_binding is not None
+                              else "pickup" if self.pickup is not None else "dry-run"),
+                        cast_key=self.cast_binding)
         except BaseException:
             self.__exit__(None, None, None)
             raise
@@ -102,9 +110,35 @@ class PickupTiming:
         self, round_id: str, window: GameWindow, landed_sample: int, landed_ns: int,
         analysis_dir: Path,
     ) -> None:
+        self.completed = False
+        self.last_finish_reason = None
         self.round = FishingRound(round_id, window, landed_sample, landed_ns + self.timeout_ns)
         self._write("round_started", analysis_dir=str(analysis_dir.resolve()),
                     landed_sample=landed_sample, client_screen_bounds=window.bounds)
+
+    def cast(self, round_id: str, window: GameWindow, key: int) -> bool:
+        from .windows_pickup import PickupBlocked
+
+        assert self.pickup is not None
+        self.completed = False
+        self.last_finish_reason = None
+        self.scores.clear()
+        self.round = FishingRound(round_id, window, self.sample, time.monotonic_ns() + 8_000_000_000)
+        self._write("cast_requested", key=self.cast_binding, client_screen_bounds=window.bounds)
+        try:
+            self.pickup.cast(window, key)
+        except PickupBlocked as exc:
+            self._write("cast_blocked", reason=str(exc))
+            self.finish("cast_blocked")
+            print(f"已取消抛竿，{exc}", flush=True)
+            return False
+        except (OSError, RuntimeError) as exc:
+            self._write("cast_failed", reason=str(exc))
+            self.finish("cast_failed")
+            raise
+        self._write("cast_sent")
+        print("Windows 已接收抛竿输入。", flush=True)
+        return True
 
     def review(self, record: dict | None) -> None:
         current = self.round
@@ -119,11 +153,34 @@ class PickupTiming:
         if record is None or record["actual_point"] is None:
             self.finish("no_bobber" if record is not None else "review_skipped")
             return
-        current.point = tuple(record["actual_point"])
+        self.arm(tuple(record["actual_point"]), review_id=record["review_id"])
+
+    def arm(
+        self, point: tuple[int, int], *, review_id: str | None = None,
+        score: float | None = None,
+    ) -> None:
+        current = self.round
+        if current is None:
+            return
+        if self.desktop.foreground_window() != current.window:
+            self.finish("window_changed")
+            return
+        if time.monotonic_ns() >= current.deadline_ns:
+            self.finish("timeout")
+            return
+        current.point = point
         current.armed_sample = self.sample
-        self._write("armed", point=current.point, armed_sample=current.armed_sample,
-                    review_id=record["review_id"])
-        self.overlay.show("已确认浮标，等待上钩", "info")
+        self._write(
+            "armed", point=current.point, armed_sample=current.armed_sample, review_id=review_id,
+            position_source="review" if review_id is not None else "automatic", vision_score=score,
+        )
+        if review_id is not None:
+            self.overlay.show("已确认浮标，等待上钩", "info")
+        else:
+            print(f"已自动定位浮标 {point}，等待上钩。", flush=True)
+
+    def locating_finished(self, reason: str) -> None:
+        self._write("landing_search_finished", reason=reason)
 
     def mark_bite(self) -> None:
         current = self.round
@@ -213,8 +270,19 @@ class PickupTiming:
             raise
         else:
             self._write("pickup_sent", point=current.point, screen_point=screen_point)
+            print(f"已发送拾取右键，等待 {PICKUP_WAIT_SECONDS:g} 秒后将鼠标移到右下角。", flush=True)
+            if self.pickup.stopped.wait(PICKUP_WAIT_SECONDS):
+                self.finish("emergency_stop")
+                return
+            try:
+                parked_point = self.pickup.park_cursor(current.window)
+            except (PickupBlocked, OSError) as exc:
+                self._write("cursor_park_blocked", reason=str(exc))
+                self.finish("cursor_park_blocked")
+                print(f"未能将鼠标移到右下角，{exc}", flush=True)
+                return
+            self._write("cursor_parked", screen_point=parked_point)
             self.finish("pickup_sent")
-            print("已发送一次拾取右键，请查看游戏中的拾取结果。", flush=True)
 
     def finish(self, reason: str) -> None:
         current = self.round
@@ -229,7 +297,17 @@ class PickupTiming:
                     manual_marked=current.manual_sample is not None, relative_to_manual_ms=offset)
         self.round = None
         self.completed = True
+        self.last_finish_reason = reason
         self.desktop.hide_marker()
+
+    def loop_stopped(self, reason: str, **details: object) -> None:
+        self._write("loop_stopped", reason=reason, **details)
+
+    def loop_started(self, round_number: int) -> None:
+        self._write("loop_round_started", round_number=round_number)
+
+    def loop_recovering(self, reason: str, round_number: int) -> None:
+        self._write("loop_recovering", reason=reason, round_number=round_number)
 
     def _write(self, kind: str, **details: object) -> None:
         entry = {

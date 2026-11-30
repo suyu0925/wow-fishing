@@ -1,14 +1,16 @@
 import json
+import sys
 import tempfile
 import unittest
-from unittest.mock import patch
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
 
 import numpy as np
 from PIL import Image
 
 from wow_bobber_vision.cli import main
-from wow_bobber_vision.vision import detect, search_region
+from wow_bobber_vision.vision import confirmed_landing, detect, search_region
 
 
 class PreviewTests(unittest.TestCase):
@@ -24,6 +26,86 @@ class PreviewTests(unittest.TestCase):
                 self.assertEqual(artifacts / "captures", parsed.output)
                 if logs is not None:
                     self.assertEqual(artifacts / logs, parsed.log_dir)
+
+    def test_cast_rounds_defaults_to_one_and_accepts_zero_for_infinite_loop(self) -> None:
+        with patch("wow_bobber_vision.cli._capture") as capture:
+            self.assertEqual(0, main(["cast", "--cast-key", "middle", "--model", "example"]))
+            parsed, _ = capture.call_args.args
+            self.assertEqual(1, parsed.rounds)
+            self.assertEqual(0, main([
+                "cast", "--cast-key", "middle", "--rounds", "0", "--model", "example",
+            ]))
+            parsed, _ = capture.call_args.args
+            self.assertEqual(0, parsed.rounds)
+
+    def test_cast_rejects_negative_rounds(self) -> None:
+        with patch("sys.stderr"):
+            self.assertEqual(1, main([
+                "cast", "--cast-key", "middle", "--rounds", "-1", "--model", "example",
+            ]))
+
+    @unittest.skipUnless(sys.platform == "win32", "Win32 cast loop")
+    def test_cast_restarts_only_after_success_or_recoverable_round_end(self) -> None:
+        for rounds, first_result, expected_attempts in (
+            (1, "timeout", 1),
+            (2, "pickup_sent", 2),
+            (2, "no_bobber", 2),
+            (2, "timeout", 2),
+            (2, "landing_not_captured", 2),
+            (0, "timeout", 2),
+            (0, "window_changed", 1),
+            (0, "review_skipped", 1),
+            (0, "emergency_stop", 1),
+        ):
+            with (
+                self.subTest(rounds=rounds, result=first_result),
+                tempfile.TemporaryDirectory() as log_dir,
+                patch("wow_bobber_vision.windows.WindowsCapture") as capture,
+                patch("wow_bobber_vision.review_overlay.ReviewOverlay") as review,
+                patch("wow_bobber_vision.windows_pickup.WindowsPickup") as pickup,
+                patch("wow_bobber_vision.pickup_timing.PickupTiming") as timing,
+                patch("wow_bobber_vision.cli._automatic_round") as cast_round,
+            ):
+                desktop = capture.return_value.__enter__.return_value
+                desktop.next_hotkey.side_effect = [1, 1, None, None]
+                window = object()
+                baselines = [SimpleNamespace(window=window), SimpleNamespace(window=window)]
+                desktop.capture_burst.side_effect = baselines
+                stopped = pickup.return_value.__enter__.return_value.stopped
+                stopped.is_set.return_value = False
+                state = timing.return_value.__enter__.return_value
+                state.completed = False
+                state.update.return_value = None
+
+                def finish_round(*args):
+                    state.completed = True
+                    state.last_finish_reason = first_result if cast_round.call_count == 1 else "pickup_sent"
+                    stopped.is_set.return_value = first_result == "emergency_stop" or (
+                        rounds == 0 and cast_round.call_count == 2
+                    )
+
+                cast_round.side_effect = finish_round
+                overlay = review.return_value.__enter__.return_value
+                actions = Mock()
+                actions.attach_mock(desktop.capture_burst, "capture")
+                actions.attach_mock(overlay.close, "close")
+                actions.attach_mock(cast_round, "cast")
+                self.assertEqual(0, main([
+                    "cast", "--cast-key", "middle", "--rounds", str(rounds),
+                    "--model", "example", "--log-dir", log_dir,
+                ]))
+
+                expected = ["capture", "cast"]
+                if expected_attempts == 2:
+                    expected.extend(["close", "capture", "cast"])
+                    self.assertIs(baselines[1], cast_round.call_args.args[-2])
+                self.assertEqual(expected, [event[0] for event in actions.mock_calls])
+                if stopped.is_set.return_value:
+                    state.finish.assert_called_once_with("emergency_stop")
+                if expected_attempts == 2 and first_result != "pickup_sent":
+                    state.loop_recovering.assert_called_once_with(first_result, 1)
+                else:
+                    state.loop_recovering.assert_not_called()
 
     def setUp(self) -> None:
         baseline = np.full((270, 480, 3), (34, 62, 82), dtype=np.uint8)
@@ -50,6 +132,21 @@ class PreviewTests(unittest.TestCase):
     def test_large_scene_change_skips_difference(self) -> None:
         after = [np.full_like(frame, 245) for frame in self.after]
         self.assertEqual(([], True), detect(self.before, after, self.roi))
+
+    def test_automatic_landing_requires_a_new_stable_and_unambiguous_template(self) -> None:
+        template = self.after[1][102:114, 249:263].copy()
+
+        def best(before: list[np.ndarray], after: list[np.ndarray]):
+            candidates, changed = detect(before, after, self.roi, template)
+            return confirmed_landing(before, after, self.roi, template, candidates, changed)
+
+        self.assertEqual((256, 108), best(self.before, self.after).point)
+        self.assertIsNone(best(self.after, self.after))
+        self.assertIsNone(best(self.before, [self.before[0], self.after[1], self.before[2]]))
+        doubled = [frame.copy() for frame in self.after]
+        for frame in doubled:
+            frame[82:94, 289:303] = template
+        self.assertIsNone(best(self.before, doubled))
 
     def test_saved_capture_can_be_analyzed_with_template(self) -> None:
         with tempfile.TemporaryDirectory() as directory:

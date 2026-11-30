@@ -78,3 +78,17 @@ uv pip install --python .\.venv\Scripts\python.exe -e ..\audio-collector -e ..\a
 按 **Ctrl+Alt+B**，手动抛竿，等浮标落水后按 **Ctrl+Alt+N**。在游戏覆盖层确认或修正点位，随后保持镜头不动并松开鼠标键和修饰键。模型检测到上钩后，程序会在确认点发送一次右键并退出。可用 **Ctrl+Alt+J** 急停。
 
 默认等待上限是 20 秒。超时、窗口失焦或点位被其他窗口遮住时结束本轮。运行记录写入 `artifacts/pickups/<运行目录>/events.jsonl`，其中 `pickup_sent` 表示 Windows 接收了右键按下和松开。拾取结果可在游戏里查看。
+
+## 连续自动抛竿和拾取
+
+使用游戏内已经绑定的钓鱼键。可使用英文字母、数字、F1–F12 或 `middle`（鼠标中键）。`--rounds` 默认是 `1`，正整数限制抛竿尝试次数，`0` 表示无限循环。下面以鼠标中键运行最多 10 轮为例，在 `bobber-vision` 目录运行。
+
+```powershell
+.\.venv\Scripts\wow-bobber-vision.exe cast --cast-key middle --rounds 10 --model "..\audio-training\artifacts\runs\<训练目录>\model" --template ".\artifacts\bobber-template.png"
+```
+
+保持固定镜头，切回游戏按一次 **Ctrl+Alt+B**。程序截取本轮抛竿前画面、发送钓鱼键，并在控制台和屏幕提示层显示已发送，然后用连续三帧寻找稳定的新浮标。确认点位后等待上钩并发送拾取右键，等 0.5 秒后把鼠标移到游戏画面右下角，再继续下一轮。**Ctrl+Alt+J** 可随时急停。
+
+如果使用 `--cast-key middle`，启动前把鼠标放在游戏画面内，并避开动作条等界面控件。程序在鼠标当前位置按下并松开中键。拾取后如果鼠标留在右下角，下一轮会在该处按中键。
+
+定位阶段每轮最多搜寻约 4 秒。模板候选有歧义、稳定性不足或未提供模板时，会打开本轮复核按钮。选择「没有浮标」、未捕获落水画面或本轮超时后，程序会清理本轮状态，再重新截图抛竿。失焦、主动跳过或输入被拦截会停止循环。日志写入 `artifacts/casts/<运行目录>/events.jsonl`，记录每轮的抛竿、定位、拾取输入、鼠标位置和恢复原因。

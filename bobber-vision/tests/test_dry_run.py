@@ -42,7 +42,10 @@ class DryRunTests(unittest.TestCase):
                 simulation.update()
                 simulation.mark_bite()
                 simulation.finish("new_round")
+                self.assertEqual("new_round", simulation.last_finish_reason)
                 simulation.begin("second", window, 48_000, 2_000_000_000, Path(directory))
+                self.assertFalse(simulation.completed)
+                self.assertIsNone(simulation.last_finish_reason)
                 simulation.review({"actual_point": [432, 90], "review_id": "review-2"})
                 simulation.desktop.foreground_window.return_value = None
                 simulation.scores.append((81_600, 0.99, True))

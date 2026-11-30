@@ -76,9 +76,12 @@ class WindowsCapture:
             self.api.UnregisterHotKey(None, hotkey_id)
         self.api.SetThreadDpiAwarenessContext(self._previous_dpi)
 
-    def register_hotkeys(self, *, include_bite: bool = False, stop_on_main: bool = True) -> None:
+    def register_hotkeys(
+        self, *, include_bite: bool = False, stop_on_main: bool = True,
+        include_landing: bool = True,
+    ) -> None:
         for hotkey_id, key in enumerate("BNJK" if include_bite else "BNJ", start=1):
-            if key == "J" and not stop_on_main:
+            if (key == "J" and not stop_on_main) or (key == "N" and not include_landing):
                 continue
             # MOD_ALT | MOD_CONTROL | MOD_NOREPEAT
             if not self.api.RegisterHotKey(None, hotkey_id, 0x4003, ord(key)):

@@ -8,6 +8,11 @@ from threading import Event, Thread
 from .windows import GameWindow, WindowsCapture
 
 
+VK_MBUTTON = 0x04
+MOUSEEVENTF_MIDDLEDOWN = 0x0020
+MOUSEEVENTF_MIDDLEUP = 0x0040
+
+
 class MouseInput(ctypes.Structure):
     _fields_ = [
         ("dx", wintypes.LONG), ("dy", wintypes.LONG), ("data", wintypes.DWORD),
@@ -15,9 +20,32 @@ class MouseInput(ctypes.Structure):
     ]
 
 
+class KeyboardInput(ctypes.Structure):
+    _fields_ = [
+        ("key", wintypes.WORD), ("scan_code", wintypes.WORD), ("flags", wintypes.DWORD),
+        ("time", wintypes.DWORD), ("extra_info", wintypes.WPARAM),
+    ]
+
+
+class InputData(ctypes.Union):
+    _fields_ = [("mouse", MouseInput), ("keyboard", KeyboardInput)]
+
+
 class Input(ctypes.Structure):
-    # MOUSEINPUT is the largest member of Win32's INPUT union.
-    _fields_ = [("type", wintypes.DWORD), ("mouse", MouseInput)]
+    _anonymous_ = ("data",)
+    _fields_ = [("type", wintypes.DWORD), ("data", InputData)]
+
+
+def cast_key(value: str) -> int:
+    key = value.upper()
+    if key == "MIDDLE":
+        return VK_MBUTTON
+    if len(key) == 1 and key in "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789":
+        return ord(key)
+    function_keys = {f"F{number}": 0x6F + number for number in range(1, 13)}
+    if key in function_keys:
+        return function_keys[key]
+    raise ValueError("--cast-key 支持单个英文字母、数字、F1 至 F12 或 middle（鼠标中键）")
 
 
 class PickupBlocked(RuntimeError):
@@ -25,7 +53,7 @@ class PickupBlocked(RuntimeError):
 
 
 class WindowsPickup:
-    """One verified right-click on the foreground game's confirmed point."""
+    """Verified keyboard and mouse events directed at the foreground game."""
 
     def __init__(self, desktop: WindowsCapture) -> None:
         self.desktop = desktop
@@ -46,6 +74,8 @@ class WindowsPickup:
         api.GetAncestor.restype = wintypes.HWND
         api.SendInput.argtypes = [wintypes.UINT, ctypes.POINTER(Input), ctypes.c_int]
         api.SendInput.restype = wintypes.UINT
+        api.MapVirtualKeyW.argtypes = [wintypes.UINT, wintypes.UINT]
+        api.MapVirtualKeyW.restype = wintypes.UINT
 
     def __enter__(self) -> WindowsPickup:
         self._thread.start()
@@ -90,27 +120,75 @@ class WindowsPickup:
         if not self.api.GetCursorPos(ctypes.byref(actual)) or (actual.x, actual.y) != (x, y):
             raise PickupBlocked("鼠标未到达确认点")
         self._check_target(window, actual, deadline_ns)
-        events = (Input * 2)(Input(mouse=MouseInput(flags=0x0008)), Input(mouse=MouseInput(flags=0x0010)))
+        self._send(Input(mouse=MouseInput(flags=0x0008)), Input(mouse=MouseInput(flags=0x0010)))
+        return x, y
+
+    def park_cursor(self, window: GameWindow) -> tuple[int, int]:
+        _, _, right, bottom = window.bounds
+        x, y = right - 1, bottom - 1
+        deadline_ns = time.monotonic_ns() + 500_000_000
+        self._check_target(window, wintypes.POINT(x, y), deadline_ns)
+        if not self.api.SetCursorPos(x, y):
+            raise ctypes.WinError(ctypes.get_last_error())
+        actual = wintypes.POINT()
+        if not self.api.GetCursorPos(ctypes.byref(actual)) or (actual.x, actual.y) != (x, y):
+            raise PickupBlocked("鼠标未到达游戏画面右下角")
+        return x, y
+
+    def cast(self, window: GameWindow, key: int) -> None:
+        deadline_ns = time.monotonic_ns() + 2_000_000_000
+        # Ctrl+Alt+B must be released before sending the game's own binding.
+        while True:
+            self._check_window(window, deadline_ns)
+            if not any(self._pressed(button) for button in (0x11, 0x12, 0x10, ord("B"), key)):
+                break
+            self.stopped.wait(0.02)
+        if key == VK_MBUTTON:
+            cursor = wintypes.POINT()
+            left, top, right, bottom = window.bounds
+            if not self.api.GetCursorPos(ctypes.byref(cursor)):
+                raise ctypes.WinError(ctypes.get_last_error())
+            if not (left <= cursor.x < right and top <= cursor.y < bottom):
+                raise PickupBlocked("请将鼠标移到游戏画面内")
+            self._check_target(window, cursor, deadline_ns)
+            self._send(
+                Input(mouse=MouseInput(flags=MOUSEEVENTF_MIDDLEDOWN)),
+                Input(mouse=MouseInput(flags=MOUSEEVENTF_MIDDLEUP)),
+            )
+            return
+        scan_code = self.api.MapVirtualKeyW(key, 0)  # MAPVK_VK_TO_VSC
+        if not scan_code:
+            raise PickupBlocked("Windows 无法映射钓鱼快捷键")
+        self._check_window(window, deadline_ns)
+        self._send(
+            Input(type=1, keyboard=KeyboardInput(scan_code=scan_code, flags=0x0008)),
+            Input(type=1, keyboard=KeyboardInput(scan_code=scan_code, flags=0x000A)),
+        )
+
+    def _send(self, down: Input, up: Input) -> None:
+        events = (Input * 2)(down, up)
         ctypes.set_last_error(0)
         sent = self.api.SendInput(len(events), events, ctypes.sizeof(Input))
         if sent != len(events):
             error = ctypes.get_last_error()
             if sent == 1:
                 self.api.SendInput(1, ctypes.byref(events[1]), ctypes.sizeof(Input))
-            raise RuntimeError(f"Windows 接收了 {sent}/2 个鼠标事件，错误码 {error}")
-        return x, y
+            raise RuntimeError(f"Windows 接收了 {sent}/2 个输入事件，错误码 {error}")
 
-    def _check_target(self, window: GameWindow, point: wintypes.POINT, deadline_ns: int) -> None:
+    def _check_window(self, window: GameWindow, deadline_ns: int) -> None:
         if self.stopped.is_set() or all(self._pressed(key) for key in (0x11, 0x12, ord("J"))):
             raise PickupBlocked("已按下急停")
         if time.monotonic_ns() >= deadline_ns:
-            raise PickupBlocked("拾取时机已过期")
+            raise PickupBlocked("输入时机已过期")
         if self.desktop.foreground_window() != window:
             raise PickupBlocked("游戏窗口失焦或客户区已变化")
+
+    def _check_target(self, window: GameWindow, point: wintypes.POINT, deadline_ns: int) -> None:
+        self._check_window(window, deadline_ns)
         hit = self.api.WindowFromPoint(point)
         if not hit or self.api.GetAncestor(hit, 2) != window.handle:  # GA_ROOT
             raise PickupBlocked("确认点被其他窗口遮挡")
-        if any(self._pressed(key) for key in (0x01, 0x02, 0x04, 0x10, 0x11, 0x12)):
+        if any(self._pressed(key) for key in (0x01, 0x02, VK_MBUTTON, 0x10, 0x11, 0x12)):
             raise PickupBlocked("用户正按住鼠标键或修饰键")
 
     def _pressed(self, key: int) -> bool:
