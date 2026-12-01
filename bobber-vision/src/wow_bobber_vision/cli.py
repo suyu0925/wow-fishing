@@ -18,7 +18,9 @@ import numpy as np
 from PIL import Image, ImageDraw
 
 from .review import Review
-from .vision import FRAMES_PER_BURST, Candidate, Rect, confirmed_landing, detect, search_region
+from .vision import (
+    FRAMES_PER_BURST, Candidate, Rect, confirmed_landing, detect, search_region, validate_templates,
+)
 
 if TYPE_CHECKING:
     from .pickup_timing import PickupTiming
@@ -69,7 +71,10 @@ def main(argv: list[str] | None = None) -> int:
     review.add_argument("--analysis", help="分析目录名，默认使用最近一次分析")
     for command in (capture, dry_run, pickup, cast, analyze):
         command.add_argument("--roi", type=int, nargs=4, metavar=("X", "Y", "W", "H"))
-        command.add_argument("--template", type=Path, help="同一游戏缩放下裁出的浮标 PNG")
+        help_text = "同一游戏缩放下裁出的浮标 PNG 或包含 PNG 的目录"
+        if command is cast:
+            help_text += "，默认读取 artifacts/templates"
+        command.add_argument("--template", type=Path, help=help_text)
     args = parser.parse_args(argv)
     try:
         if args.command == "cast" and args.rounds < 0:
@@ -77,11 +82,14 @@ def main(argv: list[str] | None = None) -> int:
         if args.command == "review":
             _review_saved(args.session, args.analysis)
         else:
-            template = _load_image(args.template) if args.template is not None else None
-            if args.command != "analyze":
-                _capture(args, template)
+            if args.command == "cast" and args.template is None:
+                templates = _load_templates(artifacts / "templates", fallback=artifacts / "bobber-template.png")
             else:
-                _analyze(args.session, args.roi, template)
+                templates = _load_templates(args.template)
+            if args.command != "analyze":
+                _capture(args, templates)
+            else:
+                _analyze(args.session, args.roi, templates)
     except KeyboardInterrupt:
         pass
     except (OSError, ValueError, RuntimeError, cv2.error) as exc:
@@ -90,7 +98,7 @@ def main(argv: list[str] | None = None) -> int:
     return 0
 
 
-def _capture(args: argparse.Namespace, template: np.ndarray | None) -> None:
+def _capture(args: argparse.Namespace, templates: tuple[np.ndarray, ...]) -> None:
     if os.name != "nt":
         raise ValueError("窗口截图和热键需要 Windows")
     from .review_overlay import ReviewOverlay
@@ -193,7 +201,7 @@ def _capture(args: argparse.Namespace, template: np.ndarray | None) -> None:
                     before = next_before
                     rounds_started += 1
                     timing.loop_started(rounds_started)
-                    _automatic_round(args, template, titles, desktop, overlay, timing, pickup, before, binding)
+                    _automatic_round(args, templates, titles, desktop, overlay, timing, pickup, before, binding)
                 time.sleep(0.02)
                 continue
             if hotkey == 3:
@@ -212,7 +220,7 @@ def _capture(args: argparse.Namespace, template: np.ndarray | None) -> None:
                     rounds_started += 1
                     print(f"开始第 {rounds_started} 轮自动抛竿。", flush=True)
                     timing.loop_started(rounds_started)
-                    _automatic_round(args, template, titles, desktop, overlay, timing, pickup, before, binding)
+                    _automatic_round(args, templates, titles, desktop, overlay, timing, pickup, before, binding)
                 continue
             try:
                 if hotkey == 1:
@@ -236,7 +244,7 @@ def _capture(args: argparse.Namespace, template: np.ndarray | None) -> None:
                     raise ValueError("两次截图的窗口或位置不同，请重新采集抛竿前画面")
                 session = _save_capture(args.output, before, after)
                 before = None
-                analysis, candidates = _analyze(session, args.roi, template)
+                analysis, candidates = _analyze(session, args.roi, templates)
                 if _offer_review(desktop, overlay, after, analysis, candidates) and timing is not None:
                     timing.begin(session.name, after.window, landed_sample, landed_ns, analysis)
             except (OSError, ValueError, cv2.error) as exc:
@@ -261,16 +269,14 @@ def _offer_review(
 
 
 def _automatic_round(
-    args: argparse.Namespace, template: np.ndarray | None, titles: tuple[str, ...],
+    args: argparse.Namespace, templates: tuple[np.ndarray, ...], titles: tuple[str, ...],
     desktop: WindowsCapture, overlay: ReviewOverlay, timing: PickupTiming,
     pickup: WindowsPickup, before: Burst, binding: int,
 ) -> None:
     baseline = [np.asarray(frame) for frame in before.frames]
     height, width = baseline[0].shape[:2]
     roi = search_region(width, height, args.roi)
-    # Validate the template before sending a key.
-    if template is not None:
-        detect(baseline, baseline, roi, template)
+    validate_templates(templates, roi)
     session = _new_directory(args.output)
     if not timing.cast(session.name, before.window, binding):
         return
@@ -293,10 +299,10 @@ def _automatic_round(
             timing.finish("window_changed")
             return
         landed_ns, landed_sample = time.monotonic_ns(), timing.sample
-        if template is not None:
+        if templates:
             frames = [np.asarray(frame) for frame in after.frames]
-            candidates, changed = detect(baseline, frames, roi, template)
-            candidate = confirmed_landing(baseline, frames, roi, template, candidates, changed)
+            candidates, changed = detect(baseline, frames, roi, templates)
+            candidate = confirmed_landing(baseline, frames, roi, templates, candidates, changed)
             if candidate is not None:
                 break
         pickup.stopped.wait(0.06)
@@ -310,7 +316,7 @@ def _automatic_round(
     if candidate is None:
         print("本轮已抛竿，浮标定位需要复核，请在游戏覆盖层确认位置。", flush=True)
     _write_capture(session, before, after)
-    analysis, candidates = _analyze(session, args.roi, template)
+    analysis, candidates = _analyze(session, args.roi, templates)
     timing.begin(session.name, after.window, landed_sample, landed_ns, analysis)
     if candidate is not None:
         timing.arm(candidate.point, score=candidate.score)
@@ -381,8 +387,25 @@ def _load_image(path: Path) -> np.ndarray:
         return np.array(image.convert("RGB"))
 
 
+def _load_templates(source: Path | None, *, fallback: Path | None = None) -> tuple[np.ndarray, ...]:
+    if source is None:
+        return ()
+    if fallback is not None or source.is_dir():
+        paths = sorted(path for path in source.glob("*") if path.suffix.lower() == ".png" and path.is_file())
+        if not paths:
+            if fallback is None:
+                raise ValueError(f"模板目录没有 PNG，{source.resolve()}")
+            paths = [fallback] if fallback.is_file() else []
+    else:
+        paths = [source]
+    images = tuple(_load_image(path) for path in paths)
+    if images:
+        print(f"已加载 {len(images)} 张浮标模板，{paths[0].resolve().parent}", flush=True)
+    return images
+
+
 def _analyze(
-    session: Path, roi_option: list[int] | None, template: np.ndarray | None
+    session: Path, roi_option: list[int] | None, templates: tuple[np.ndarray, ...]
 ) -> tuple[Path, list[Candidate]]:
     metadata = json.loads((session / "capture.json").read_text(encoding="utf-8"))
     if not isinstance(metadata, dict) or metadata.get("schema_version") != 1:
@@ -395,17 +418,21 @@ def _analyze(
     if metadata.get("image_size") != [width, height]:
         raise ValueError("截图尺寸与 capture.json 不一致")
     roi = search_region(width, height, roi_option)
-    candidates, scene_changed = detect(before, after, roi, template)
+    candidates, scene_changed = detect(before, after, roi, templates)
     destination = _new_directory(session / "analyses")
     _save_preview(destination / "preview.png", after[1], roi, candidates)
-    if template is not None:
-        Image.fromarray(template).save(destination / "template.png")
+    template_files = []
+    for index, image in enumerate(templates, start=1):
+        name = "template.png" if index == 1 else f"template-{index}.png"
+        Image.fromarray(image).save(destination / name)
+        template_files.append(name)
     _write_json(destination / "candidates.json", {
         "schema_version": 1,
         "image_size": [width, height],
         "search_box": roi,
         "large_scene_change": scene_changed,
-        "template_used": template is not None,
+        "template_used": bool(templates),
+        "template_files": template_files,
         "candidates": [asdict(candidate) for candidate in candidates],
     })
     if scene_changed:

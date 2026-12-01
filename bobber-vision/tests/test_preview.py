@@ -44,6 +44,35 @@ class PreviewTests(unittest.TestCase):
                 "cast", "--cast-key", "middle", "--rounds", "-1", "--model", "example",
             ]))
 
+    def test_cast_loads_default_directory_and_honors_explicit_template(self) -> None:
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            patch("wow_bobber_vision.cli._artifact_root", return_value=Path(directory)),
+            patch("wow_bobber_vision.cli._capture") as capture,
+        ):
+            root = Path(directory)
+            templates = root / "templates"
+            templates.mkdir()
+            legacy = root / "bobber-template.png"
+            first = self.after[1][102:114, 249:263]
+            second = first[:, :11]
+            Image.fromarray(first).save(legacy)
+            options = ["cast", "--cast-key", "middle", "--model", "example"]
+            self.assertEqual(0, main(options))
+            self.assertEqual(1, len(capture.call_args.args[1]))
+            Image.fromarray(first).save(templates / "a.png")
+            Image.fromarray(second).save(templates / "b.PNG")
+            (templates / "notes.txt").write_text("ignored", encoding="utf-8")
+            self.assertEqual(0, main(options))
+            loaded = capture.call_args.args[1]
+            self.assertEqual(2, len(loaded))
+            np.testing.assert_array_equal(loaded[0], first)
+            np.testing.assert_array_equal(loaded[1], second)
+            self.assertEqual(0, main([*options, "--template", str(legacy)]))
+            self.assertEqual(1, len(capture.call_args.args[1]))
+            self.assertEqual(0, main([*options, "--template", str(templates)]))
+            self.assertEqual(2, len(capture.call_args.args[1]))
+
     @unittest.skipUnless(sys.platform == "win32", "Win32 cast loop")
     def test_cast_restarts_only_after_success_or_recoverable_round_end(self) -> None:
         for rounds, first_result, expected_attempts in (
@@ -170,5 +199,23 @@ class PreviewTests(unittest.TestCase):
                 candidates = report["candidates"]
                 self.assertEqual(["template", "difference"], [c["method"] for c in candidates])
                 self.assertEqual([256, 108], candidates[0]["point"])
+                self.assertEqual("template.png", report["template_files"][candidates[0]["template_index"]])
                 with Image.open(result.parent / "preview.png") as preview:
                     self.assertEqual((480, 270), preview.size)
+
+    def test_multiple_templates_merge_the_same_position_and_keep_distinct_candidates(self) -> None:
+        template = self.after[1][102:114, 249:263].copy()
+        other = np.random.default_rng(2).integers(0, 256, (10, 12, 3), dtype=np.uint8)
+        templates = (other, template, template.copy())
+        candidates, changed = detect(self.before, self.after, self.roi, templates)
+        self.assertEqual([1], [candidate.template_index for candidate in candidates if candidate.method == "template"])
+        accepted = confirmed_landing(self.before, self.after, self.roi, templates, candidates, changed)
+        self.assertIsNotNone(accepted)
+        self.assertEqual((256, 108), accepted.point)
+
+        ambiguous = [frame.copy() for frame in self.after]
+        for frame in ambiguous:
+            frame[82:92, 289:301] = other
+        candidates, changed = detect(self.before, ambiguous, self.roi, templates)
+        self.assertEqual(2, sum(candidate.method == "template" for candidate in candidates))
+        self.assertIsNone(confirmed_landing(self.before, ambiguous, self.roi, templates, candidates, changed))

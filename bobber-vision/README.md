@@ -84,8 +84,10 @@ uv pip install --python .\.venv\Scripts\python.exe -e ..\audio-collector -e ..\a
 使用游戏内已经绑定的钓鱼键。可使用英文字母、数字、F1–F12 或 `middle`（鼠标中键）。`--rounds` 默认是 `1`，正整数限制抛竿尝试次数，`0` 表示无限循环。下面以鼠标中键运行最多 10 轮为例，在 `bobber-vision` 目录运行。
 
 ```powershell
-.\.venv\Scripts\wow-bobber-vision.exe cast --cast-key middle --rounds 10 --model "..\audio-training\artifacts\runs\<训练目录>\model" --template ".\artifacts\bobber-template.png"
+.\.venv\Scripts\wow-bobber-vision.exe cast --cast-key middle --rounds 10 --model "..\audio-training\artifacts\runs\<训练目录>\model"
 ```
+
+把同一游戏缩放下裁出的浮标 PNG 放进 `bobber-vision/artifacts/templates`。`cast` 省略 `--template` 时会加载该目录的所有 PNG。目录不存在或没有 PNG 时，回退到 `bobber-vision/artifacts/bobber-template.png`。两处都没有模板时，使用人工复核。也可以用 `--template` 指定单张 PNG 或其他模板目录，`analyze` 同样支持这两种写法。
 
 保持固定镜头，切回游戏按一次 **Ctrl+Alt+B**。程序截取本轮抛竿前画面、发送钓鱼键，并在控制台和屏幕提示层显示已发送，然后用连续三帧寻找稳定的新浮标。确认点位后等待上钩并发送拾取右键，等 0.5 秒后把鼠标移到游戏画面右下角，再继续下一轮。**Ctrl+Alt+J** 可随时急停。
 
