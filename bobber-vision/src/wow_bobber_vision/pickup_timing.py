@@ -146,7 +146,7 @@ class PickupTiming:
         assert self.round is not None
         self.round.review_started_sample = self.sample
 
-    def review(self, record: dict | None) -> None:
+    def review(self, record: dict | None, *, timed_out: bool = False) -> None:
         current = self.round
         if current is None:
             return
@@ -163,8 +163,11 @@ class PickupTiming:
         if time.monotonic_ns() >= current.deadline_ns:
             self.finish("timeout")
             return
-        if record is None or record["actual_point"] is None:
-            self.finish("no_bobber" if record is not None else "review_skipped")
+        if record is None:
+            self.finish("review_timeout" if timed_out else "review_skipped")
+            return
+        if record["actual_point"] is None:
+            self.finish("no_bobber")
             return
         self.arm(tuple(record["actual_point"]), review_id=record["review_id"])
 

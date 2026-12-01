@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import ctypes
 import os
+import time
 from collections.abc import Callable
 from ctypes import wintypes
 from dataclasses import dataclass
@@ -17,6 +18,7 @@ from .windows import GameWindow, WindowsCapture
 WndProc = ctypes.WINFUNCTYPE(
     ctypes.c_ssize_t, wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM
 )
+REVIEW_IDLE_NS = 5_000_000_000
 
 
 class WindowClass(ctypes.Structure):
@@ -84,10 +86,13 @@ class ScreenshotView:
 
 class ReviewOverlay:
     def __init__(
-        self, desktop: WindowsCapture, *, on_review: Callable[[dict | None], None] | None = None
+        self, desktop: WindowsCapture, *, on_review: Callable[[dict | None], None] | None = None,
+        on_timeout: Callable[[], None] | None = None,
     ) -> None:
         self.desktop = desktop
         self.on_review = on_review
+        self.on_timeout = on_timeout
+        self.idle_deadline_ns: int | None = None
         self.api = desktop.api
         self.gdi = ctypes.WinDLL("gdi32", use_last_error=True)
         kernel = ctypes.WinDLL("kernel32")
@@ -173,6 +178,8 @@ class ReviewOverlay:
         except (OSError, ValueError):
             self.close()
             raise
+        if target is not None:
+            self.idle_deadline_ns = time.monotonic_ns() + REVIEW_IDLE_NS
         return True
 
     def close(self) -> None:
@@ -182,6 +189,7 @@ class ReviewOverlay:
         if self.target is not None:
             self.desktop.hide_marker()
         self.target = None
+        self.idle_deadline_ns = None
         self.review = None
         self.frame = self.base = None
         self.pixels = b""
@@ -193,6 +201,11 @@ class ReviewOverlay:
             raise failure
         if self.target is not None and self.desktop.foreground_window() != self.target:
             self.close()
+        elif self.idle_deadline_ns is not None and time.monotonic_ns() >= self.idle_deadline_ns:
+            self.close()
+            print("浮标复核 5 秒无操作，已跳过。", flush=True)
+            if self.on_timeout is not None:
+                self.on_timeout()
 
     def _layout(self) -> None:
         assert self.review is not None
@@ -296,6 +309,8 @@ class ReviewOverlay:
             if self.on_review is not None:
                 self.on_review(None)
             return
+        if self.idle_deadline_ns is not None:
+            self.idle_deadline_ns = time.monotonic_ns() + REVIEW_IDLE_NS
         if action == "fix":
             self.viewing = self.picking = True
             self.status = "在截图上点击真实浮标的中心"

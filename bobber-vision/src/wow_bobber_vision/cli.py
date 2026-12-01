@@ -17,6 +17,7 @@ import cv2
 import numpy as np
 from PIL import Image, ImageDraw
 
+from .cnn import BobberCNN, locate_cnn
 from .review import Review
 from .vision import (
     FRAMES_PER_BURST, Candidate, Rect, confirmed_landing, detect, search_region, validate_templates,
@@ -29,8 +30,10 @@ if TYPE_CHECKING:
     from .windows_pickup import WindowsPickup
 
 
+CAST_SETTLE_SECONDS = 1.0
 RECOVERABLE_ROUND_ENDS = {
     "bite_during_review": "在复核期间已上钩",
+    "review_timeout": "浮标复核已超时",
     "no_bobber": "未找到浮标",
     "landing_not_captured": "未捕获浮标落水画面",
     "timeout": "超时",
@@ -56,6 +59,8 @@ def main(argv: list[str] | None = None) -> int:
         "--rounds", type=int, default=1,
         help="自动抛竿轮数，默认 1，设置为 0 表示无限循环",
     )
+    cast.add_argument("--auto-vision", action="store_true", help="允许经跨帧核验的 CNN 候选自动进入等待上钩")
+    cast.add_argument("--no-review", action="store_true", help="跳过复核，自动锁定首选候选；无候选则跳过本轮")
     artifacts = _artifact_root()
     for live in (capture, dry_run, pickup, cast):
         live.add_argument("--output", type=Path, default=artifacts / "captures")
@@ -67,14 +72,20 @@ def main(argv: list[str] | None = None) -> int:
         timing.add_argument("--log-dir", type=Path, default=artifacts / log_folder)
     analyze = commands.add_parser("analyze", help="用已保存的截图重新计算候选")
     analyze.add_argument("--session", type=Path, required=True)
+    train = commands.add_parser("train-vision", help="用人工复核的截图训练、校准并回放浮标 CNN")
+    train.add_argument("--captures", type=Path, default=artifacts / "captures")
+    train.add_argument("--output", type=Path, required=True, help="新的模型输出目录")
+    train.add_argument("--epochs", type=int, default=25)
+    train.add_argument("--template", type=Path, help="用于回放对照的模板文件或目录，默认读取 artifacts/templates")
     review = commands.add_parser("review", help="打开已保存的一轮浮标识别复核窗口")
     review.add_argument("--session", type=Path, required=True)
     review.add_argument("--analysis", help="分析目录名，默认使用最近一次分析")
     for command in (capture, dry_run, pickup, cast, analyze):
         command.add_argument("--roi", type=int, nargs=4, metavar=("X", "Y", "W", "H"))
+        command.add_argument("--vision-model", type=Path, help="浮标 CNN 模型目录")
         help_text = "同一游戏缩放下裁出的浮标 PNG 或包含 PNG 的目录"
         if command is cast:
-            help_text += "，默认读取 artifacts/templates"
+            help_text += "，未启用 CNN 时默认读取 artifacts/templates"
         command.add_argument("--template", type=Path, help=help_text)
     args = parser.parse_args(argv)
     try:
@@ -82,15 +93,26 @@ def main(argv: list[str] | None = None) -> int:
             raise ValueError("--rounds 必须是非负整数，0 表示无限循环")
         if args.command == "review":
             _review_saved(args.session, args.analysis)
+        elif args.command == "train-vision":
+            from .cnn_training import train_cnn
+
+            templates = (
+                _load_templates(args.template) if args.template is not None
+                else _load_templates(artifacts / "templates", fallback=artifacts / "bobber-template.png")
+            )
+            train_cnn(args.captures, args.output, args.epochs, templates)
         else:
-            if args.command == "cast" and args.template is None:
+            args.detector = BobberCNN(args.vision_model) if args.vision_model is not None else None
+            if args.command == "cast" and args.auto_vision and args.detector is None:
+                raise ValueError("--auto-vision 需要 --vision-model")
+            if args.command == "cast" and args.template is None and args.detector is None:
                 templates = _load_templates(artifacts / "templates", fallback=artifacts / "bobber-template.png")
             else:
                 templates = _load_templates(args.template)
             if args.command != "analyze":
                 _capture(args, templates)
             else:
-                _analyze(args.session, args.roi, templates)
+                _analyze(args.session, args.roi, templates, args.detector)
     except KeyboardInterrupt:
         pass
     except (OSError, ValueError, RuntimeError, cv2.error) as exc:
@@ -138,7 +160,8 @@ def _capture(args: argparse.Namespace, templates: tuple[np.ndarray, ...]) -> Non
             elif binding is None:
                 print("单轮实拾取。确认点位后，上钩时发送一次右键，随后退出。", flush=True)
         overlay = stack.enter_context(ReviewOverlay(
-            desktop, on_review=timing.review if timing is not None else None
+            desktop, on_review=timing.review if timing is not None else None,
+            on_timeout=(lambda: timing.review(None, timed_out=True)) if timing is not None else None,
         ))
         desktop.register_hotkeys(
             include_bite=args.command == "dry-run", stop_on_main=pickup is None,
@@ -247,7 +270,7 @@ def _capture(args: argparse.Namespace, templates: tuple[np.ndarray, ...]) -> Non
                     raise ValueError("两次截图的窗口或位置不同，请重新采集抛竿前画面")
                 session = _save_capture(args.output, before, after)
                 before = None
-                analysis, candidates = _analyze(session, args.roi, templates)
+                analysis, candidates = _analyze(session, args.roi, templates, args.detector)
                 if _offer_review(desktop, overlay, after, analysis, candidates) and timing is not None:
                     timing.begin(session.name, after.window, landed_sample, landed_ns, analysis)
             except (OSError, ValueError, cv2.error) as exc:
@@ -283,11 +306,15 @@ def _automatic_round(
     session = _new_directory(args.output)
     if not timing.cast(session.name, before.window, binding):
         return
-    print("已发送抛竿键，正在查找浮标。", flush=True)
-    timing.overlay.show("已发送抛竿键，正在查找浮标", "info")
+    print("已发送抛竿键，等待浮标落水。", flush=True)
+    timing.overlay.show("已发送抛竿键，等待浮标落水", "info")
+    if pickup.stopped.wait(CAST_SETTLE_SECONDS):
+        return
+    print("正在查找浮标。", flush=True)
     search_until = time.monotonic_ns() + 4_000_000_000
     candidate = None
     after = None
+    evaluated = None
     while time.monotonic_ns() < search_until:
         if pickup.stopped.is_set() or timing.update():
             return
@@ -302,12 +329,19 @@ def _automatic_round(
             timing.finish("window_changed")
             return
         landed_ns, landed_sample = time.monotonic_ns(), timing.sample
-        if templates:
+        if args.detector is not None:
+            if args.auto_vision or args.no_review:
+                frames = [np.asarray(frame) for frame in after.frames]
+                candidates, changed, proposal = locate_cnn(args.detector, baseline, frames, roi, templates)
+                evaluated = candidates, changed
+                candidate = proposal
+        elif templates:
             frames = [np.asarray(frame) for frame in after.frames]
             candidates, changed = detect(baseline, frames, roi, templates)
+            evaluated = candidates, changed
             candidate = confirmed_landing(baseline, frames, roi, templates, candidates, changed)
-            if candidate is not None:
-                break
+        if candidate is not None:
+            break
         pickup.stopped.wait(0.06)
     if pickup.stopped.is_set():
         return
@@ -315,11 +349,25 @@ def _automatic_round(
         timing.finish("landing_not_captured")
         return
 
-    timing.locating_finished("confirmed" if candidate is not None else "review_required")
-    if candidate is None:
+    reason = "confirmed"
+    if candidate is None and args.no_review:
+        if evaluated is None:
+            frames = [np.asarray(frame) for frame in after.frames]
+            evaluated = detect(baseline, frames, roi, templates)
+        candidates, _ = evaluated
+        if candidates:
+            candidate = candidates[0]
+            reason = "best_candidate"
+            print(f"免复核模式锁定首选点 {candidate.point}，视觉得分 {candidate.score:.3f}。", flush=True)
+        else:
+            reason = "no_bobber"
+            print("本轮没有浮标候选，已跳过。", flush=True)
+    elif candidate is None:
+        reason = "review_required"
         print("本轮已抛竿，浮标定位需要复核，请在游戏覆盖层确认位置。", flush=True)
+    timing.locating_finished(reason)
     _write_capture(session, before, after)
-    analysis, candidates = _analyze(session, args.roi, templates)
+    analysis, candidates = _analyze(session, args.roi, templates, args.detector, evaluated=evaluated)
     timing.begin(session.name, after.window, landed_sample, landed_ns, analysis)
     if candidate is not None:
         timing.arm(candidate.point, score=candidate.score)
@@ -328,6 +376,8 @@ def _automatic_round(
                 desktop.show_marker(after.window, candidate, seconds=1.0)
             except OSError as exc:
                 print(f"无法绘制候选十字，{exc}", file=sys.stderr)
+    elif args.no_review:
+        timing.finish("no_bobber")
     elif _offer_review(desktop, overlay, after, analysis, candidates):
         timing.start_review()
     else:
@@ -410,7 +460,8 @@ def _load_templates(source: Path | None, *, fallback: Path | None = None) -> tup
 
 
 def _analyze(
-    session: Path, roi_option: list[int] | None, templates: tuple[np.ndarray, ...]
+    session: Path, roi_option: list[int] | None, templates: tuple[np.ndarray, ...],
+    model: BobberCNN | None = None, *, evaluated: tuple[list[Candidate], bool] | None = None,
 ) -> tuple[Path, list[Candidate]]:
     metadata = json.loads((session / "capture.json").read_text(encoding="utf-8"))
     if not isinstance(metadata, dict) or metadata.get("schema_version") != 1:
@@ -423,7 +474,12 @@ def _analyze(
     if metadata.get("image_size") != [width, height]:
         raise ValueError("截图尺寸与 capture.json 不一致")
     roi = search_region(width, height, roi_option)
-    candidates, scene_changed = detect(before, after, roi, templates)
+    if evaluated is not None:
+        candidates, scene_changed = evaluated
+    elif model is not None:
+        candidates, scene_changed, _ = locate_cnn(model, before, after, roi, templates)
+    else:
+        candidates, scene_changed = detect(before, after, roi, templates)
     destination = _new_directory(session / "analyses")
     _save_preview(destination / "preview.png", after[1], roi, candidates)
     template_files = []
@@ -438,6 +494,7 @@ def _analyze(
         "large_scene_change": scene_changed,
         "template_used": bool(templates),
         "template_files": template_files,
+        **({"vision_model": model.info} if model is not None else {}),
         "candidates": [asdict(candidate) for candidate in candidates],
     })
     if scene_changed:

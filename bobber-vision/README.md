@@ -28,7 +28,7 @@ uv pip install --python .\.venv\Scripts\python.exe -e .
 - 点位偏了或漏检时，点 **修正位置**。覆盖层显示这一轮的截图，黄色十字是程序点位。点击真实浮标的中心，绿色十字会标出你选的位置，再点 **保存位置**。
 - 画面里确实没有浮标时，点 **没有浮标**。想直接继续钓鱼，点 **跳过**。
 
-保存或跳过后覆盖层自动关闭。切走游戏、移动窗口或开始下一轮也会关闭本轮复核。每次保存都会在该分析的 `reviews` 子目录追加一条 JSON，记录本轮判断、程序点位和人工确认的点位。
+保存或跳过后覆盖层自动关闭。实时复核连续 5 秒无操作会自动跳过，点「修正位置」和选点等操作会重新计时。切走游戏、移动窗口或开始下一轮也会关闭本轮复核。每次保存都会在该分析的 `reviews` 子目录追加一条 JSON，记录本轮判断、程序点位和人工确认的点位。
 
 也可以在独立窗口补标以前的一轮。把 `--session` 指向当时输出的采集目录。默认复核最新分析，也可用 `--analysis` 指定分析目录名。
 
@@ -49,6 +49,27 @@ uv pip install --python .\.venv\Scripts\python.exe -e .
 保持镜头不动，比较多次抛竿时十字是否落在真实浮标上。也可以在未抛竿时连续采集两组画面，观察水波和其他物体产生的误识别。模板匹配使用当前截图缩放下的固定尺寸。提供模板后，达到模板阈值的候选优先用于屏幕标记，缺少模板候选时使用画面差分结果。
 
 如果窗口标题不含 `World of Warcraft` 或 `魔兽世界`，向 `capture` 加上 `--window-title "你的窗口标题片段"`。
+
+## 浮标 CNN
+
+`--vision-model` 指向训练导出的目录，适用于 `capture`、`analyze`、`dry-run`、`pickup` 和 `cast`。下面从 `bobber-vision` 目录启动人工抛竿复核。推理使用现有 OpenCV 依赖。
+
+```powershell
+.\.venv\Scripts\wow-bobber-vision.exe capture --vision-model ".\artifacts\vision-models\cnn-final"
+```
+
+可以追加 `--template ".\artifacts\templates"`，在 CNN 候选附近做多尺度匹配。换镜头远近后从下一轮重新采集基准画面。点位等待上钩期间应保持镜头固定。浮标完全不可见时，用「没有浮标」标记截图。
+
+要训练新模型，先安装训练依赖，再将 `--output` 指向一个新目录。默认使用 `artifacts/captures` 下已复核的轮次，按时间分组划分训练、阈值校准和留出回放。可用 `--captures` 指定采集目录。至少需要四组间隔超过 30 分钟的已复核轮次，训练组至少需要 12 个有效浮标点位。
+
+```powershell
+uv pip install --python .\.venv\Scripts\python.exe -e ".[training]"
+.\.venv\Scripts\wow-bobber-vision.exe train-vision --output ".\artifacts\vision-models\next"
+```
+
+输出包含 `model.json`、`weights.onnx` 和 `evaluation.json`。回放报告将首选点命中、正确与错误自动锁定、单组帧处理耗时分别列出。使用 `--template` 可指定对照模板。抛竿前后原始截图和既有标注继续作为只读输入。
+
+`cast --vision-model <目录>` 默认要求人工复核。对实验模型完成回放和实机核对后，可追加 `--auto-vision` 试用自动点位确认。此模式要求跨帧稳定且相对抛竿前有新增证据，低分、歧义或大幅画面变化的回合仍进入人工复核。
 
 ## 模拟拾取时机
 
@@ -87,10 +108,14 @@ uv pip install --python .\.venv\Scripts\python.exe -e ..\audio-collector -e ..\a
 .\.venv\Scripts\wow-bobber-vision.exe cast --cast-key middle --rounds 10 --model "..\audio-training\artifacts\runs\<训练目录>\model"
 ```
 
-把同一游戏缩放下裁出的浮标 PNG 放进 `bobber-vision/artifacts/templates`。`cast` 省略 `--template` 时会加载该目录的所有 PNG。目录不存在或没有 PNG 时，回退到 `bobber-vision/artifacts/bobber-template.png`。两处都没有模板时，使用人工复核。也可以用 `--template` 指定单张 PNG 或其他模板目录，`analyze` 同样支持这两种写法。
+把同一游戏缩放下裁出的浮标 PNG 放进 `bobber-vision/artifacts/templates`。模板模式下，`cast` 省略 `--template` 时会加载该目录的所有 PNG。目录不存在或没有 PNG 时，回退到 `bobber-vision/artifacts/bobber-template.png`。两处都没有模板时，使用人工复核。也可以用 `--template` 指定单张 PNG 或其他模板目录，`analyze` 同样支持这两种写法。
 
-保持固定镜头，切回游戏按一次 **Ctrl+Alt+B**。程序截取本轮抛竿前画面、发送钓鱼键，并在控制台和屏幕提示层显示已发送，然后用连续三帧寻找稳定的新浮标。确认点位后等待上钩并发送拾取右键，等 0.5 秒后把鼠标移到游戏画面右下角，再继续下一轮。**Ctrl+Alt+J** 可随时急停。
+保持固定镜头，切回游戏按一次 **Ctrl+Alt+B**。程序截取本轮抛竿前画面、发送钓鱼键，并在控制台和屏幕提示层显示已发送。抛竿后先等 1 秒，再用连续三帧寻找稳定的新浮标。确认点位后等待上钩并发送拾取右键，等 0.5 秒后把鼠标移到游戏画面右下角，再继续下一轮。**Ctrl+Alt+J** 可随时急停。
 
 如果使用 `--cast-key middle`，启动前把鼠标放在游戏画面内，并避开动作条等界面控件。程序在鼠标当前位置按下并松开中键。拾取后如果鼠标留在右下角，下一轮会在该处按中键。
 
-定位阶段每轮最多搜寻约 4 秒。模板候选有歧义、稳定性不足或未提供模板时，会打开本轮复核按钮。复核期间检测到上钩时，程序会记录事件，等你保存反馈或点「跳过」后直接开始下一轮。选择「没有浮标」、未捕获落水画面或本轮超时也会重新截图抛竿。失焦、上钩前主动跳过或输入被拦截会停止循环。日志写入 `artifacts/casts/<运行目录>/events.jsonl`，记录每轮的抛竿、定位、拾取输入、鼠标位置和恢复原因。
+定位阶段每轮最多搜寻约 4 秒。候选有歧义或证据不足时，会打开本轮复核按钮。复核期间检测到上钩时，程序会记录事件，在复核结束后直接开始下一轮。复核超时自动跳过、选择「没有浮标」、未捕获落水画面或本轮超时时，有剩余轮数就重新抛竿。失焦、上钩前主动跳过或输入被拦截会停止循环。
+
+给原来的 `cast` 命令加上 `--no-review` 可以关掉复核弹窗。指定 `--vision-model` 时，此参数也会启用 CNN 自动定位。常规定位未锁定时，程序会采用最后一组截图原本会显示在复核界面上的首选点，因此低分或有歧义的候选也可能被锁定。没有候选时跳过本轮。
+
+日志写入 `artifacts/casts/<运行目录>/events.jsonl`，记录每轮的抛竿、定位、拾取输入、鼠标位置和恢复原因。免复核时采用首选点会记录 `best_candidate`，复核超时会记录 `review_timeout`。

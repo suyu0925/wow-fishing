@@ -45,19 +45,12 @@ def detect(
         raise ValueError("所有截图必须具有相同的 RGB 尺寸")
     validate_templates(template, roi)
     left, top, right, bottom = roi
-    before_roi = np.stack([frame[top:bottom, left:right] for frame in before])
-    after_roi = np.stack([frame[top:bottom, left:right] for frame in after])
-    baseline = _median_frame(before_roi)
-    current = _median_frame(after_roi)
-    change = cv2.absdiff(baseline, current).max(axis=2)
-    baseline_motion = before_roi.max(axis=0) - before_roi.min(axis=0)
-    threshold = np.maximum(24, baseline_motion.max(axis=2) * 1.5 + 12)
-    changed = change >= threshold
+    changed, change = frame_change(before, after, roi)
     scene_changed = float(changed.mean()) > 0.18
     matches = [
         candidate
         for index, image in enumerate(_template_images(template))
-        for candidate in _template_candidates(after_roi[1], image, roi, index)
+        for candidate in _template_candidates(after[1][top:bottom, left:right], image, roi, index)
     ]
     candidates = []
     for match in sorted(matches, key=lambda candidate: candidate.score, reverse=True):
@@ -72,6 +65,22 @@ def detect(
     if not scene_changed:
         candidates.extend(_difference_candidates(changed, change, roi, height))
     return candidates, scene_changed
+
+
+def frame_change(
+    before: list[np.ndarray], after: list[np.ndarray], roi: Rect,
+) -> tuple[np.ndarray, np.ndarray]:
+    left, top, right, bottom = roi
+    before_roi = [frame[top:bottom, left:right] for frame in before]
+    after_roi = [frame[top:bottom, left:right] for frame in after]
+    baseline = _median_frame(before_roi)
+    current = _median_frame(after_roi)
+    change = _max_channel(cv2.absdiff(baseline, current))
+    low = cv2.min(cv2.min(before_roi[0], before_roi[1]), before_roi[2])
+    high = cv2.max(cv2.max(before_roi[0], before_roi[1]), before_roi[2])
+    motion = _max_channel(cv2.subtract(high, low)).astype(np.uint16)
+    threshold = np.maximum(24, (motion * 3 + 25) // 2)
+    return change >= threshold, change
 
 
 def confirmed_landing(
@@ -115,12 +124,15 @@ def _contains_point(box: Rect, point: tuple[int, int]) -> bool:
     return left <= horizontal < right and top <= vertical < bottom
 
 
-def _median_frame(frames: np.ndarray) -> np.ndarray:
-    # The median of three uint8 frames without a float64 intermediate.
-    return np.maximum(
-        np.minimum(frames[0], frames[1]),
-        np.minimum(np.maximum(frames[0], frames[1]), frames[2]),
+def _median_frame(frames: list[np.ndarray]) -> np.ndarray:
+    return cv2.max(
+        cv2.min(frames[0], frames[1]), cv2.min(cv2.max(frames[0], frames[1]), frames[2]),
     )
+
+
+def _max_channel(frame: np.ndarray) -> np.ndarray:
+    red, green, blue = cv2.split(frame)
+    return cv2.max(cv2.max(red, green), blue)
 
 
 def _difference_candidates(

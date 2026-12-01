@@ -9,7 +9,7 @@ from unittest.mock import Mock, patch
 import numpy as np
 from PIL import Image
 
-from wow_bobber_vision.cli import main
+from wow_bobber_vision.cli import _automatic_round, main
 from wow_bobber_vision.vision import confirmed_landing, detect, search_region
 
 
@@ -79,6 +79,7 @@ class PreviewTests(unittest.TestCase):
             (1, "timeout", 1),
             (2, "pickup_sent", 2),
             (2, "bite_during_review", 2),
+            (2, "review_timeout", 2),
             (2, "no_bobber", 2),
             (2, "timeout", 2),
             (2, "landing_not_captured", 2),
@@ -155,6 +156,53 @@ class PreviewTests(unittest.TestCase):
         self.assertFalse(large_change)
         self.assertEqual([(251, 104, 261, 112)], [candidate.box for candidate in candidates])
         self.assertEqual((256, 108), candidates[0].point)
+
+    def test_no_review_uses_the_preview_point_or_ends_the_round_without_a_candidate(self) -> None:
+        detected, _ = detect(self.before, self.after, self.roi)
+        for candidates, interrupted in ((detected, False), ([], False), (detected, True)):
+            with self.subTest(candidates=candidates, interrupted=interrupted), tempfile.TemporaryDirectory() as directory, patch(
+                "wow_bobber_vision.cli.time.monotonic_ns", side_effect=(0, 1, 2, 5_000_000_000)
+            ), patch(
+                "wow_bobber_vision.cli.locate_cnn", return_value=(candidates, False, None),
+            ) as locate, patch(
+                "wow_bobber_vision.cli._write_capture"
+            ), patch(
+                "wow_bobber_vision.cli._analyze", return_value=(Path(directory), candidates),
+            ), patch("wow_bobber_vision.cli._offer_review") as review:
+                args = SimpleNamespace(
+                    output=Path(directory), roi=None, auto_vision=False, no_review=True, detector=Mock(),
+                )
+                window = object()
+                before = SimpleNamespace(window=window, frames=self.before)
+                desktop, timing, pickup, overlay = Mock(), Mock(sample=123), Mock(), Mock()
+                timing.update.return_value = None
+                pickup.stopped.is_set.return_value = False
+                pickup.stopped.wait.return_value = interrupted
+
+                def capture_after_wait(_titles):
+                    pickup.stopped.wait.assert_called_once_with(1.0)
+                    return SimpleNamespace(window=window, frames=self.after)
+
+                desktop.capture_burst.side_effect = capture_after_wait
+                _automatic_round(args, (), (), desktop, overlay, timing, pickup, before, 1)
+
+                review.assert_not_called()
+                if interrupted:
+                    pickup.stopped.wait.assert_called_once_with(1.0)
+                    desktop.capture_burst.assert_not_called()
+                    locate.assert_not_called()
+                    timing.arm.assert_not_called()
+                    continue
+
+                locate.assert_called_once()
+                if candidates:
+                    timing.locating_finished.assert_called_once_with("best_candidate")
+                    timing.arm.assert_called_once_with(candidates[0].point, score=candidates[0].score)
+                    timing.finish.assert_not_called()
+                else:
+                    timing.locating_finished.assert_called_once_with("no_bobber")
+                    timing.finish.assert_called_once_with("no_bobber")
+                    timing.arm.assert_not_called()
 
     def test_identical_frames_have_no_candidates(self) -> None:
         self.assertEqual(([], False), detect(self.before, self.before, self.roi))

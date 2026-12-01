@@ -84,3 +84,35 @@ class ReviewTests(unittest.TestCase):
                     overlay.update()
                 self.assertIsNone(overlay.handle)
                 self.assertEqual(1, len(list((review.analysis / "reviews").glob("*.json"))))
+
+    def test_live_review_skips_after_five_seconds_without_interaction(self) -> None:
+        import sys
+        from unittest.mock import Mock
+
+        if sys.platform != "win32":
+            self.skipTest("Windows review overlay")
+        from wow_bobber_vision.review_overlay import ReviewOverlay
+        from wow_bobber_vision.windows import GameWindow, WindowsCapture
+
+        on_review, on_timeout = Mock(), Mock()
+        with tempfile.TemporaryDirectory() as directory, WindowsCapture() as desktop:
+            review = Review.load(self._analysis(Path(directory), None))
+            window = GameWindow(1, "Fixture", (0, 0, 640, 480), 96)
+            with ReviewOverlay(desktop, on_review=on_review, on_timeout=on_timeout) as overlay, patch.object(
+                desktop, "foreground_window", return_value=window
+            ), patch("wow_bobber_vision.review_overlay.time.monotonic_ns", return_value=0) as clock:
+                self.assertTrue(overlay.show(review, window))
+                clock.return_value = 4_000_000_000
+                overlay.update()
+                self.assertIsNotNone(overlay.handle)
+                overlay._click("fix", 0, 0)
+                clock.return_value = 5_000_000_000
+                overlay.update()
+                self.assertIsNotNone(overlay.handle)
+                clock.return_value = 9_000_000_000
+                overlay.update()
+                overlay.update()
+                self.assertIsNone(overlay.handle)
+                self.assertIsNone(review.latest())
+                on_review.assert_not_called()
+                on_timeout.assert_called_once_with()
