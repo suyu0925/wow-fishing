@@ -68,7 +68,7 @@ def main(argv: list[str] | None = None) -> int:
     for timing, log_folder in ((dry_run, "dry-runs"), (pickup, "pickups"), (cast, "casts")):
         timing.add_argument("--model", type=Path, required=True, help="已导出的音频模型目录")
         timing.add_argument("--device-index", type=int, help="WASAPI 回环设备索引")
-        timing.add_argument("--round-timeout", type=float, default=20, help="落水截图后等待的秒数")
+        timing.add_argument("--round-timeout", type=float, default=30, help="落水截图后等待的秒数，默认 %(default)s 秒")
         timing.add_argument("--log-dir", type=Path, default=artifacts / log_folder)
     analyze = commands.add_parser("analyze", help="用已保存的截图重新计算候选")
     analyze.add_argument("--session", type=Path, required=True)

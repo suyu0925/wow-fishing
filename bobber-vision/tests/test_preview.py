@@ -32,11 +32,13 @@ class PreviewTests(unittest.TestCase):
             self.assertEqual(0, main(["cast", "--cast-key", "middle", "--model", "example"]))
             parsed, _ = capture.call_args.args
             self.assertEqual(1, parsed.rounds)
+            self.assertEqual(30, parsed.round_timeout)
             self.assertEqual(0, main([
-                "cast", "--cast-key", "middle", "--rounds", "0", "--model", "example",
+                "cast", "--cast-key", "middle", "--rounds", "0", "--model", "example", "--round-timeout", "28",
             ]))
             parsed, _ = capture.call_args.args
             self.assertEqual(0, parsed.rounds)
+            self.assertEqual(28, parsed.round_timeout)
 
     def test_cast_rejects_negative_rounds(self) -> None:
         with patch("sys.stderr"):
