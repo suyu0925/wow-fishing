@@ -29,6 +29,8 @@ class FishingRound:
     manual_sample: int | None = None
     pickup_sample: int | None = None
     peak_score: float | None = None
+    review_started_sample: int | None = None
+    review_bite_sample: int | None = None
 
 
 class PickupTiming:
@@ -140,6 +142,10 @@ class PickupTiming:
         print("Windows 已接收抛竿输入。", flush=True)
         return True
 
+    def start_review(self) -> None:
+        assert self.round is not None
+        self.round.review_started_sample = self.sample
+
     def review(self, record: dict | None) -> None:
         current = self.round
         if current is None:
@@ -147,6 +153,13 @@ class PickupTiming:
         if self.desktop.foreground_window() != current.window:
             self.finish("window_changed")
             return
+        if current.review_started_sample is not None:
+            if self.update():
+                return
+            if current.review_bite_sample is not None:
+                self.finish("bite_during_review")
+                return
+            current.review_started_sample = None
         if time.monotonic_ns() >= current.deadline_ns:
             self.finish("timeout")
             return
@@ -208,7 +221,7 @@ class PickupTiming:
         if current is not None:
             if self.desktop.foreground_window() != current.window:
                 reason = "window_changed"
-            elif now >= current.deadline_ns:
+            elif now >= current.deadline_ns and current.review_bite_sample is None:
                 reason = "timeout"
         if reason:
             self.finish(reason)
@@ -222,6 +235,18 @@ class PickupTiming:
         return reason
 
     def _score(self, current: FishingRound, sample: int, score: float, rising: bool) -> None:
+        if current.review_started_sample is not None:
+            if (
+                current.review_bite_sample is None
+                and rising
+                and sample > current.review_started_sample
+                and self.sample - sample <= self.sample_rate // 2
+                and time.monotonic_ns() < current.deadline_ns
+            ):
+                current.review_bite_sample = sample
+                self._write("bite_during_review", audio_sample=sample, score=score)
+                print("复核期间检测到上钩，本轮将在复核结束后收尾。", flush=True)
+            return
         if (
             current.armed_sample is None
             or current.pickup_sample is not None

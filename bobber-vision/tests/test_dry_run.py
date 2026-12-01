@@ -10,6 +10,55 @@ from wow_bobber_vision.pickup_timing import PickupTiming
 
 
 class DryRunTests(unittest.TestCase):
+    def test_cast_remembers_one_bite_until_review_ends(self) -> None:
+        saved = {"actual_point": [123, 50], "review_id": "review-1"}
+        for record, update_first, finish_reason in (
+            (saved, True, "bite_during_review"),
+            (None, True, "bite_during_review"),
+            (saved, False, "bite_during_review"),
+        ):
+            with self.subTest(record=record, update_first=update_first):
+                timing = PickupTiming.__new__(PickupTiming)
+                timing.pickup = Mock()
+                timing.desktop = Mock()
+                timing.overlay = Mock()
+                timing._write = Mock()
+                window = SimpleNamespace(bounds=(10, 20, 810, 620))
+                timing.desktop.foreground_window.return_value = window
+                timing.sample_rate = 16_000
+                timing.timeout_ns = 20_000_000_000
+                timing.scores = deque()
+                timing.warned_silent = True
+                timing.recorder = SimpleNamespace(current_sample=48_000, failure=None, stream_active=True)
+
+                with patch("wow_bobber_vision.pickup_timing.time.monotonic_ns", return_value=2_000_000_000) as clock:
+                    timing.begin("first", window, 32_000, 1_000_000_000, Path.cwd())
+                    timing.start_review()
+                    timing.recorder.current_sample = 52_800
+                    timing.scores.extend([(47_000, 0.99, True), (49_600, 0.97, True), (51_200, 0.98, True)])
+                    if update_first:
+                        timing.update()
+                        self.assertEqual(49_600, timing.round.review_bite_sample)
+                        clock.return_value = 22_000_000_000
+                        self.assertIsNone(timing.update())
+                        self.assertFalse(timing.completed)
+
+                    timing.review(record)
+                    self.assertEqual(finish_reason, timing.last_finish_reason)
+                    self.assertIsNone(timing.round)
+                    timing.pickup.click.assert_not_called()
+                    timing.pickup.cast.assert_not_called()
+                    marks = [entry for entry in timing._write.call_args_list if entry.args == ("bite_during_review",)]
+                    self.assertEqual(1, len(marks))
+                    self.assertEqual(49_600, marks[0].kwargs["audio_sample"])
+
+                    timing.begin("second", window, 52_800, 22_000_000_000, Path.cwd())
+                    timing.start_review()
+                    timing.review(saved)
+                    self.assertEqual((123, 50), timing.round.point)
+                    self.assertIsNone(timing.round.review_started_sample)
+                    self.assertIsNone(timing.round.review_bite_sample)
+
     def test_pickup_is_current_fresh_and_once_per_round(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             simulation = PickupTiming.__new__(PickupTiming)

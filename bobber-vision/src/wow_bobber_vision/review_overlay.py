@@ -343,7 +343,10 @@ class ReviewOverlay:
             if message == 0x0021 and self.target is not None:  # WM_MOUSEACTIVATE
                 return 3  # MA_NOACTIVATE: the overlay still receives the click.
             if message == 0x0010 or (message == 0x0100 and wparam == 27):  # Close or Escape
-                self.close()
+                if self.review is not None:
+                    self._click("skip", 0, 0)
+                else:
+                    self.close()
                 return 0
             if message in (0x0201, 0x0202):  # Left button down and up
                 x = ctypes.c_short(lparam & 0xFFFF).value

@@ -78,6 +78,7 @@ class PreviewTests(unittest.TestCase):
         for rounds, first_result, expected_attempts in (
             (1, "timeout", 1),
             (2, "pickup_sent", 2),
+            (2, "bite_during_review", 2),
             (2, "no_bobber", 2),
             (2, "timeout", 2),
             (2, "landing_not_captured", 2),

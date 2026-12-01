@@ -30,6 +30,7 @@ if TYPE_CHECKING:
 
 
 RECOVERABLE_ROUND_ENDS = {
+    "bite_during_review": "在复核期间已上钩",
     "no_bobber": "未找到浮标",
     "landing_not_captured": "未捕获浮标落水画面",
     "timeout": "超时",
@@ -168,6 +169,8 @@ def _capture(args: argparse.Namespace, templates: tuple[np.ndarray, ...]) -> Non
                 hotkey = desktop.next_hotkey()
             except (OSError, ValueError) as exc:
                 print(f"截图预览：{exc}", file=sys.stderr, flush=True)
+                if binding is not None and timing.round is not None and timing.round.review_started_sample is not None:
+                    timing.finish("review_failed")
                 continue
             if hotkey is None:
                 if timing is not None and timing.update() and binding is None:
@@ -325,7 +328,9 @@ def _automatic_round(
                 desktop.show_marker(after.window, candidate, seconds=1.0)
             except OSError as exc:
                 print(f"无法绘制候选十字，{exc}", file=sys.stderr)
-    elif not _offer_review(desktop, overlay, after, analysis, candidates):
+    elif _offer_review(desktop, overlay, after, analysis, candidates):
+        timing.start_review()
+    else:
         timing.finish("window_changed")
 
 
