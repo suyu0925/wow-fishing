@@ -71,6 +71,21 @@ uv pip install --python .\.venv\Scripts\python.exe -e ".[training]"
 
 `cast --vision-model <目录>` 默认要求人工复核。对实验模型完成回放和实机核对后，可追加 `--auto-vision` 试用自动点位确认。此模式要求跨帧稳定且相对抛竿前有新增证据，低分、歧义或大幅画面变化的回合仍进入人工复核。
 
+## 查看浮标训练数据
+
+在 `bobber-vision` 目录运行 `inspect-data`，查看采集轮数、复核结论分布、截图尺寸和采集时间组。详情默认列出最近 10 条复核，包含人工点位、首选点位和像素偏差。指定轮次可查看对应的截图、分析预览和复核记录路径。
+
+```powershell
+.\.venv\Scripts\wow-bobber-vision.exe inspect-data
+.\.venv\Scripts\wow-bobber-vision.exe inspect-data --session '<采集轮次目录名>'
+.\.venv\Scripts\wow-bobber-vision.exe inspect-data --limit 0 --json
+.\.venv\Scripts\wow-bobber-vision.exe inspect-data --ui
+```
+
+用 `--captures` 指定其他采集目录。工具采用与 `train-vision` 相同的最新复核选择规则，每轮只统计一次。无效复核会显示文件路径和读取问题。
+
+`--ui` 在默认浏览器打开本地只读查看器。左侧按复核结论筛选并选择轮次，右侧查看截图、黄色的模型首选点和绿色的人工标注点。可切换到分析预览，用左右方向键浏览。搭配 `--session` 可直接选中指定轮次。
+
 ## 模拟拾取时机
 
 在 `bobber-vision` 目录运行。首次使用此模式时，把两个音频模块装进同一个虚拟环境。

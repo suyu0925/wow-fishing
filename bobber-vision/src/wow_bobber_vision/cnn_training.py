@@ -30,41 +30,54 @@ class Label:
     actual: tuple[int, int] | None
     predicted: tuple[int, int] | None
     review_id: str
+    verdict: str
+    image_size: tuple[int, int]
+
+
+def _read_label(session: Path, latest: Path) -> Label:
+    review = Review.load(latest.parent.parent)
+    record = json.loads(latest.read_text(encoding="utf-8"))
+    if (not isinstance(record, dict) or record.get("schema_version") != 1 or record.get("review_id") != latest.stem
+            or record.get("screenshot") != review.screenshot.name
+            or record.get("image_size") != list(review.image_size)):
+        raise ValueError(f"复核记录与截图不匹配：{latest}")
+    verdict = record.get("verdict")
+    if verdict == "no_bobber" and record.get("actual_point") is None:
+        actual = None
+    elif verdict in ("correct", "corrected"):
+        actual = _point(record.get("actual_point"), review.image_size)
+        if verdict == "correct" and actual != review.predicted:
+            raise ValueError(f"复核确认点与首选点不匹配：{latest}")
+    else:
+        raise ValueError(f"无法使用复核结论：{latest}")
+    stamp = datetime.strptime(session.name.split("Z-", 1)[0], "%Y%m%dT%H%M%S")
+    return Label(session, stamp, actual, review.predicted, latest.stem, verdict, review.image_size)
+
+
+def _latest_review(session: Path) -> Path | None:
+    return max(session.glob("analyses/*/reviews/*.json"), key=lambda path: path.name, default=None)
 
 
 def _read_labels(root: Path) -> list[Label]:
     labels = []
     for session in sorted(root.iterdir()):
-        files = list(session.glob("analyses/*/reviews/*.json"))
-        if not files:
-            continue
-        latest = max(files, key=lambda path: path.name)
-        review = Review.load(latest.parent.parent)
-        record = json.loads(latest.read_text(encoding="utf-8"))
-        if (not isinstance(record, dict) or record.get("schema_version") != 1 or record.get("review_id") != latest.stem
-                or record.get("screenshot") != review.screenshot.name
-                or record.get("image_size") != list(review.image_size)):
-            raise ValueError(f"复核记录与截图不匹配：{latest}")
-        verdict = record.get("verdict")
-        if verdict == "no_bobber" and record.get("actual_point") is None:
-            actual = None
-        elif verdict in {"correct", "corrected"}:
-            actual = _point(record.get("actual_point"), review.image_size)
-            if verdict == "correct" and actual != review.predicted:
-                raise ValueError(f"复核确认点与首选点不匹配：{latest}")
-        else:
-            raise ValueError(f"无法使用复核结论：{latest}")
-        stamp = datetime.strptime(session.name.split("Z-", 1)[0], "%Y%m%dT%H%M%S")
-        labels.append(Label(session, stamp, actual, review.predicted, latest.stem))
+        latest = _latest_review(session)
+        if latest is not None:
+            labels.append(_read_label(session, latest))
     return labels
 
 
-def _split(labels: list[Label]) -> tuple[list[Label], list[Label], list[Label]]:
+def _group_labels(labels: list[Label]) -> list[list[Label]]:
     groups: list[list[Label]] = []
     for label in labels:
         if not groups or (label.stamp - groups[-1][-1].stamp).total_seconds() > 1800:
             groups.append([])
         groups[-1].append(label)
+    return groups
+
+
+def _split(labels: list[Label]) -> tuple[list[Label], list[Label], list[Label]]:
+    groups = _group_labels(labels)
     if len(groups) < 4:
         raise ValueError("训练至少需要四组已复核截图，各组间隔超过 30 分钟")
     test = {len(groups) - 1}

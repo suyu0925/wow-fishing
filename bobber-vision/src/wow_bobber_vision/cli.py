@@ -77,6 +77,13 @@ def main(argv: list[str] | None = None) -> int:
     train.add_argument("--output", type=Path, required=True, help="新的模型输出目录")
     train.add_argument("--epochs", type=int, default=25)
     train.add_argument("--template", type=Path, help="用于回放对照的模板文件或目录，默认读取 artifacts/templates")
+    inspect = commands.add_parser("inspect-data", help="查看浮标训练数据的摘要和标注详情")
+    inspect.add_argument("--captures", type=Path, default=artifacts / "captures", help="采集目录，默认读取 artifacts/captures")
+    inspect.add_argument("--session", help="只查看指定采集轮次，填入采集目录下的轮次目录名")
+    inspect.add_argument("--limit", type=int, default=10, help="显示最近的标注条数，默认 %(default)s，0 表示全部")
+    inspect_mode = inspect.add_mutually_exclusive_group()
+    inspect_mode.add_argument("--json", action="store_true", help="以 JSON 输出摘要和详情")
+    inspect_mode.add_argument("--ui", action="store_true", help="在浏览器中查看全部已标注轮次的截图和标记")
     review = commands.add_parser("review", help="打开已保存的一轮浮标识别复核窗口")
     review.add_argument("--session", type=Path, required=True)
     review.add_argument("--analysis", help="分析目录名，默认使用最近一次分析")
@@ -101,6 +108,19 @@ def main(argv: list[str] | None = None) -> int:
                 else _load_templates(artifacts / "templates", fallback=artifacts / "bobber-template.png")
             )
             train_cnn(args.captures, args.output, args.epochs, templates)
+        elif args.command == "inspect-data":
+            if args.ui:
+                from .data_ui import open_data_viewer
+
+                open_data_viewer(args.captures, session=args.session)
+                return 0
+            from .data_viewer import format_report, inspect_data
+
+            report = inspect_data(args.captures, session=args.session, limit=args.limit)
+            if args.json:
+                print(json.dumps(report, indent=2), flush=True)
+            else:
+                print(format_report(report, single_session=args.session is not None), flush=True)
         else:
             args.detector = BobberCNN(args.vision_model) if args.vision_model is not None else None
             if args.command == "cast" and args.auto_vision and args.detector is None:

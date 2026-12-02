@@ -1,0 +1,210 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>浮标训练数据</title>
+<style>
+:root { color-scheme: dark; --bg: #0c1218; --panel: #141e27; --line: #2b3b47; --text: #e8f0f4; --muted: #9fb0bb; --gold: #ffd166; --green: #72efb6; }
+* { box-sizing: border-box; }
+body { margin: 0; min-height: 100vh; background: var(--bg); color: var(--text); font: 14px/1.45 "Inter", "Segoe UI", sans-serif; }
+header { padding: 18px 24px 16px; border-bottom: 1px solid var(--line); background: #101922; }
+h1 { margin: 0 0 8px; font-size: 20px; font-weight: 650; }
+#summary { color: var(--muted); }
+.layout { display: grid; grid-template-columns: 360px minmax(0, 1fr); min-height: calc(100vh - 91px); }
+aside { position: sticky; top: 0; align-self: start; max-height: calc(100vh - 84px); overflow: auto; border-right: 1px solid var(--line); background: var(--panel); }
+.list-title { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 16px 18px 8px; color: var(--muted); font-weight: 600; }
+select { font: inherit; color: var(--text); background: #1b2a35; border: 1px solid var(--line); border-radius: 6px; padding: 5px; }
+#sessions { display: grid; gap: 5px; padding: 0 10px 16px; }
+.session { width: 100%; padding: 10px 12px; border: 1px solid transparent; border-radius: 8px; background: transparent; color: var(--text); text-align: left; cursor: pointer; }
+.session:hover { background: #1c2b36; }
+.session.selected { border-color: #416070; background: #203440; }
+.session-id { display: block; font-family: "IBM Plex Mono", Consolas, monospace; font-size: 12px; }
+.session-meta { display: block; margin-top: 3px; color: var(--muted); font-size: 12px; }
+main { min-width: 0; padding: 20px 24px 28px; }
+.toolbar { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-bottom: 14px; }
+button { border: 1px solid var(--line); border-radius: 7px; padding: 8px 12px; background: #1b2a35; color: var(--text); cursor: pointer; }
+button:hover { background: #29404e; }
+button:disabled { cursor: default; opacity: .45; }
+.legend { margin-left: auto; color: var(--muted); }
+.dot { display: inline-block; width: 10px; height: 10px; margin: 0 4px 0 10px; border-radius: 50%; }
+.dot.predicted { background: var(--gold); }
+.dot.actual { background: var(--green); }
+.stage { display: grid; place-items: center; width: 100%; min-height: 240px; overflow: hidden; border: 1px solid var(--line); border-radius: 10px; background: #080d12; }
+.image-wrap { position: relative; width: min(100%, 1120px); line-height: 0; }
+#shot { display: block; width: 100%; height: auto; aspect-ratio: var(--ratio); object-fit: fill; }
+.marker { position: absolute; width: 24px; height: 24px; transform: translate(-50%, -50%); border: 2px solid currentColor; border-radius: 50%; box-shadow: 0 0 0 2px #0b1218; pointer-events: none; }
+.marker::before, .marker::after { position: absolute; content: ""; background: currentColor; }
+.marker::before { top: 9px; left: -5px; width: 30px; height: 2px; }
+.marker::after { top: -5px; left: 9px; width: 2px; height: 30px; }
+.marker.predicted { color: var(--gold); }
+.marker.actual { color: var(--green); }
+.marker.coincident { width: 36px; height: 36px; }
+.marker.coincident::before, .marker.coincident::after { display: none; }
+.info { display: grid; grid-template-columns: repeat(auto-fit, minmax(124px, 1fr)); gap: 10px; margin-top: 14px; }
+.card { padding: 12px 14px; border: 1px solid var(--line); border-radius: 8px; background: var(--panel); }
+.label { color: var(--muted); font-size: 12px; }
+.value { margin-top: 3px; font-family: "IBM Plex Mono", Consolas, monospace; }
+#paths { margin-top: 12px; color: var(--muted); font-size: 12px; }
+a { color: #a9d9ff; }
+@media (max-width: 900px) { .layout { grid-template-columns: 1fr; } aside { position: static; max-height: 230px; border-right: 0; border-bottom: 1px solid var(--line); } .legend { width: 100%; margin-left: 0; } }
+</style>
+</head>
+<body>
+<header><h1>浮标训练数据</h1><div id="summary"></div></header>
+<div class="layout">
+<aside>
+  <div class="list-title"><span>已标注轮次</span><select id="filter" aria-label="复核结论"><option value="">全部结论</option></select></div>
+  <div id="sessions"></div>
+</aside>
+<main>
+<p id="empty" hidden>当前没有符合条件的标注。</p>
+<div id="viewer" hidden>
+<div class="toolbar"><button id="previous">上一轮</button><button id="next">下一轮</button><button id="toggle">显示分析预览</button><span class="legend"><span class="dot predicted"></span>模型首选点<span class="dot actual"></span>人工标注点</span></div>
+<div class="stage">
+  <div class="image-wrap" id="image-wrap">
+    <img id="shot" alt="浮标截图">
+    <span class="marker predicted" id="predicted" hidden></span>
+    <span class="marker actual" id="actual" hidden></span>
+  </div>
+  <p id="image-error" role="status" hidden>无法加载截图。请检查文件是否仍存在。</p>
+</div>
+<div class="info">
+  <div class="card"><div class="label">复核结论</div><div class="value" id="verdict"></div></div>
+  <div class="card"><div class="label">模型首选点</div><div class="value" id="predicted-coordinate"></div></div>
+  <div class="card"><div class="label">人工标注点</div><div class="value" id="actual-coordinate"></div></div>
+  <div class="card"><div class="label">点位偏差</div><div class="value" id="error"></div></div>
+</div>
+<div id="paths">
+  <a id="original-link" target="_blank" rel="noopener">打开原尺寸截图</a>　<a id="review-link" target="_blank" rel="noopener">打开复核记录</a>
+</div>
+</div>
+</main>
+</div>
+<script>
+const data = __VIEWER_DATA__;
+const { report, verdicts } = data;
+const byId = id => document.getElementById(id);
+const sessions = byId("sessions");
+const filter = byId("filter");
+const shot = byId("shot");
+const wrap = byId("image-wrap");
+const toggle = byId("toggle");
+const summary = report.summary;
+let records = report.details;
+let index = Math.max(0, records.findIndex(record => record.session === data.initial_session));
+let showPreview = false;
+
+byId("summary").textContent = [
+  "已标注 " + summary.reviewed_sessions + " / " + summary.capture_sessions + " 轮",
+  "浮标 " + summary.positive_labels,
+  ...Object.entries(verdicts).map(([key, label]) => label + " " + summary.verdict_counts[key])
+].join("　");
+
+for (const [key, label] of Object.entries(verdicts)) {
+  filter.add(new Option(label, key));
+}
+
+function renderList() {
+  sessions.replaceChildren();
+  records.forEach((record, position) => {
+    const button = document.createElement("button");
+    button.type = "button";
+    button.className = "session";
+    const identifier = document.createElement("span");
+    identifier.className = "session-id";
+    identifier.textContent = record.session;
+    const verdict = document.createElement("span");
+    verdict.className = "session-meta";
+    verdict.textContent = verdicts[record.verdict];
+    button.append(identifier, verdict);
+    button.onclick = () => {
+      index = position;
+      render();
+    };
+    sessions.append(button);
+  });
+}
+
+function showPoint(name, point, [width, height]) {
+  const marker = byId(name);
+  byId(name + "-coordinate").textContent = point ? "(" + point.join(", ") + ")" : "—";
+  marker.hidden = !point;
+  if (point) {
+    marker.style.left = ((point[0] + 0.5) / width * 100) + "%";
+    marker.style.top = ((point[1] + 0.5) / height * 100) + "%";
+  }
+}
+
+function render() {
+  const record = records[index];
+  byId("empty").hidden = Boolean(record);
+  byId("viewer").hidden = !record;
+  if (!record) return;
+  const previousSelection = sessions.querySelector(".selected");
+  if (previousSelection) {
+    previousSelection.classList.remove("selected");
+    previousSelection.removeAttribute("aria-current");
+  }
+  const selection = sessions.children[index];
+  selection.classList.add("selected");
+  selection.setAttribute("aria-current", "true");
+
+  const [width, height] = record.image_size;
+  wrap.style.setProperty("--ratio", width / height);
+  const preview = showPreview && record.preview;
+  toggle.disabled = !record.preview;
+  toggle.textContent = preview ? "显示原始截图" : "显示分析预览";
+  const source = preview || record.screenshot;
+  if (shot.getAttribute("src") !== source) {
+    wrap.hidden = false;
+    byId("image-error").hidden = true;
+    shot.src = source;
+  }
+  showPoint("predicted", record.predicted_point, record.image_size);
+  showPoint("actual", record.actual_point, record.image_size);
+  byId("predicted").classList.toggle("coincident", record.pixel_error === 0);
+  byId("verdict").textContent = verdicts[record.verdict];
+  byId("error").textContent = record.pixel_error == null ? "—" : record.pixel_error.toFixed(2) + " px";
+  byId("original-link").href = record.screenshot;
+  byId("review-link").href = record.review_path;
+  byId("previous").disabled = index === 0;
+  byId("next").disabled = index === records.length - 1;
+}
+
+function move(step) {
+  const next = index + step;
+  if (next < 0 || next >= records.length) return;
+  index = next;
+  render();
+  sessions.children[index].scrollIntoView({ block: "nearest" });
+}
+
+shot.onerror = () => {
+  wrap.hidden = true;
+  byId("image-error").hidden = false;
+};
+filter.onchange = () => {
+  const session = records[index]?.session;
+  records = filter.value ? report.details.filter(record => record.verdict === filter.value) : report.details;
+  index = Math.max(0, records.findIndex(record => record.session === session));
+  renderList();
+  render();
+};
+byId("previous").onclick = () => move(-1);
+byId("next").onclick = () => move(1);
+toggle.onclick = () => {
+  showPreview = !showPreview;
+  render();
+};
+document.addEventListener("keydown", event => {
+  if (event.altKey || event.ctrlKey || event.metaKey || event.target === filter) return;
+  if (event.key === "ArrowLeft") move(-1);
+  if (event.key === "ArrowRight") move(1);
+});
+renderList();
+render();
+if (data.initial_session) sessions.children[index].scrollIntoView({ block: "nearest" });
+</script>
+</body>
+</html>
